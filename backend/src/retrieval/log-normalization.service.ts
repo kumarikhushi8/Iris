@@ -14,14 +14,17 @@ import { redactSecrets } from "../common/redact-secrets";
 //   build (ubuntu-latest)/3_Run tests.txt
 //
 // Strategy:
-//   1. Group all .txt files by their top-level "job" directory.
-//   2. Score each job by failure keyword density across ALL its steps.
-//   3. Concatenate the winning job's steps in numeric order.
-//   4. Slice to MAX_EXCERPT_CHARS, keeping the tail (failure appears there).
-//   5. If no directory structure exists (single-level zip), fall back to
-//      the globally highest-scoring single file.
+//   1. Treat each job directory as one candidate, and each file at the top
+//      level as its own: GitHub also puts one combined log per job there.
+//   2. Pick the candidate GitHub itself marked as failed ("##[error]"), using
+//      failure keywords only to break ties or when there is no marker.
+//   3. Join that job's steps in order and cut the excerpt so it ENDS just
+//      after the last error marker. Cleanup steps run after the failure, so
+//      the plain tail of the log is often not the interesting part.
 
 const MAX_EXCERPT_CHARS = 12_000; // keep prompts focused but not tiny
+const CHARS_AFTER_ERROR = 500;
+const ERROR_MARKER = "##[error]";
 const ANSI_PATTERN = /\x1B\[[0-9;]*[a-zA-Z]/g;
 const TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s?/gm;
 
@@ -51,13 +54,13 @@ export class LogNormalizationService {
     // ── Group entries by job directory ──────────────────────────────────────
     // entryName examples:
     //   "build (ubuntu-latest)/3_Run tests.txt"  → job = "build (ubuntu-latest)"
-    //   "Run tests.txt"                          → job = "" (flat zip)
+    //   "0_build.txt"                            → its own candidate
     type LogEntry = { stepNum: number; name: string; cleaned: string };
     const jobMap = new Map<string, LogEntry[]>();
 
     for (const entry of entries) {
       const slashIdx = entry.entryName.indexOf("/");
-      const job = slashIdx >= 0 ? entry.entryName.slice(0, slashIdx) : "";
+      const job = slashIdx >= 0 ? entry.entryName.slice(0, slashIdx) : entry.entryName;
       const fileName = slashIdx >= 0 ? entry.entryName.slice(slashIdx + 1) : entry.entryName;
 
       const raw = entry.getData().toString("utf8");
@@ -86,17 +89,16 @@ export class LogNormalizationService {
     winningSteps.sort((a, b) => a.stepNum - b.stepNum);
 
     this.logger.log(
-      `Selected job "${bestJob || "(flat)"}" (score ${bestScore}) with ${winningSteps.length} step(s) ` +
+      `Selected job "${bestJob}" (score ${bestScore}) with ${winningSteps.length} step(s) ` +
         `from ${entries.length} total log file(s)`,
     );
 
     const fullLog = winningSteps.map((s) => s.cleaned).join("\n\n--- step separator ---\n\n");
 
-    // Keep the tail where failure messages typically appear, plus a window
-    // of context from the mid-section (where tests execute) to give the AI
-    // enough signal to propose a targeted fix.
-    const tail = fullLog.slice(-MAX_EXCERPT_CHARS);
-    return redactSecrets(tail);
+    const marker = fullLog.lastIndexOf(ERROR_MARKER);
+    const end = marker < 0 ? fullLog.length : Math.min(fullLog.length, marker + CHARS_AFTER_ERROR);
+    // Redact before cutting, so a secret split by the cut is still recognised.
+    return redactSecrets(fullLog.slice(0, end)).slice(-MAX_EXCERPT_CHARS);
   }
 
   private async fetchWithRetry(url: string, attempts: number): Promise<Buffer> {
@@ -124,6 +126,8 @@ export class LogNormalizationService {
   private failureScore(content: string): number {
     const keywords = ["error", "fail", "exception", "assert", "traceback", "expected", "actual", "fatal", "panic"];
     const lower = content.toLowerCase();
-    return keywords.reduce((score, kw) => score + (lower.split(kw).length - 1), 0);
+    const keywordHits = keywords.reduce((score, kw) => score + (lower.split(kw).length - 1), 0);
+    // Any real error marker outweighs any number of keywords.
+    return (content.split(ERROR_MARKER).length - 1) * 1_000_000 + keywordHits;
   }
-}
+}
