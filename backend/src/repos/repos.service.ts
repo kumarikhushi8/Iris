@@ -1,101 +1,83 @@
-import { Injectable, NotFoundException, ConflictException } from "@nestjs/common";
+import {
+  BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException,
+} from "@nestjs/common";
+import { IrisUser } from "../auth/current-user.decorator";
+import { ownRepo } from "../common/own-repo";
 import { PrismaService } from "../database/prisma.service";
+import { GithubService } from "../github/github.service";
+
+export const AUTONOMY_LEVELS = ["comment_only", "draft_pr_eligible"] as const;
+export type AutonomyLevel = (typeof AUTONOMY_LEVELS)[number];
 
 // Satisfies: FR-2
 // Handles repository connection and per-repository autonomy configuration.
-// Users connect repos via their GitHub App installation; this service records
-// the connection and persists the chosen autonomy_level.
 @Injectable()
 export class ReposService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly github: GithubService,
+  ) {}
 
-  /**
-   * List all repositories connected by a specific user.
-   */
+  /** The repositories a user has connected. */
   async listForUser(userId: string) {
-    return this.prisma.repo.findMany({
-      where: { userId },
-      orderBy: { createdAt: "asc" },
-    });
+    return this.prisma.repo.findMany({ where: ownRepo(userId), orderBy: { createdAt: "asc" } });
   }
 
   /**
-   * Connect a repository. Idempotent — if the same githubRepoId is already
-   * connected by this user, returns the existing record rather than erroring.
-   * If it is connected by a different user, throws ConflictException.
+   * Connect a repository, or reconnect one that was disconnected. GitHub, not
+   * the request, decides what it is called and whether this person may use it.
    */
-  async connect(params: {
-    userId: string;
-    githubRepoId: string;
-    name: string;           // "owner/repo"
-    installationId: string;
-    autonomyLevel?: "comment_only" | "draft_pr_eligible";
-  }) {
-    // Check if already connected
-    const existing = await this.prisma.repo.findUnique({
-      where: { githubRepoId: params.githubRepoId },
-    });
+  async connect(user: IrisUser, params: { githubRepoId: string; installationId: string; autonomyLevel?: AutonomyLevel }) {
+    if (params.autonomyLevel) checkLevel(params.autonomyLevel);
+    const allowed = await this.github.listRepositoriesFor(params.installationId, user);
+    const repo = allowed.find((r) => String(r.id) === String(params.githubRepoId));
+    if (!repo) throw new ForbiddenException("You need write access to this repository on GitHub, and the Iris app installed on it");
 
+    const githubRepoId = String(repo.id);
+    const existing = await this.prisma.repo.findUnique({ where: { githubRepoId } });
+    if (existing && !existing.disconnectedAt && existing.userId !== user.id) {
+      throw new ConflictException(`${repo.full_name} is already connected by another user`);
+    }
+
+    const data = { userId: user.id, name: repo.full_name, installationId: params.installationId };
     if (existing) {
-      if (existing.userId !== params.userId) {
-        throw new ConflictException(
-          `Repository ${params.name} is already connected by another user`,
-        );
-      }
-      // Same user, same repo — idempotent upsert of name/installation in case it changed
       return this.prisma.repo.update({
         where: { id: existing.id },
-        data: {
-          name: params.name,
-          installationId: params.installationId,
-          autonomyLevel: params.autonomyLevel ?? existing.autonomyLevel,
-        },
+        data: { ...data, disconnectedAt: null, autonomyLevel: params.autonomyLevel ?? existing.autonomyLevel },
       });
     }
-
     return this.prisma.repo.create({
-      data: {
-        userId: params.userId,
-        githubRepoId: params.githubRepoId,
-        name: params.name,
-        installationId: params.installationId,
-        autonomyLevel: params.autonomyLevel ?? "comment_only",
-      },
+      data: { ...data, githubRepoId, autonomyLevel: params.autonomyLevel ?? "comment_only" },
     });
   }
 
-  /**
-   * Update the autonomy level for a connected repository (FR-2).
-   * Only the owner can change the setting.
-   */
-  async setAutonomy(
-    repoId: string,
-    userId: string,
-    autonomyLevel: "comment_only" | "draft_pr_eligible",
-  ) {
-    const repo = await this.prisma.repo.findUnique({ where: { id: repoId } });
-    if (!repo) throw new NotFoundException("Repository not found");
-    if (repo.userId !== userId) {
-      throw new ConflictException("Only the owner can change the autonomy setting");
-    }
-
-    return this.prisma.repo.update({
-      where: { id: repoId },
-      data: { autonomyLevel },
-    });
+  /** Update what Iris may do in a repository (FR-2). */
+  async setAutonomy(repoId: string, userId: string, autonomyLevel: AutonomyLevel) {
+    checkLevel(autonomyLevel);
+    await this.findOwn(repoId, userId);
+    return this.prisma.repo.update({ where: { id: repoId }, data: { autonomyLevel } });
   }
 
   /**
-   * Disconnect a repository. Removes it from Iris — no future events from
-   * this repo will be processed.
+   * Stop watching a repository. Its builds, diagnoses and decisions stay as the
+   * audit trail; the indexed source code is deleted.
    */
   async disconnect(repoId: string, userId: string) {
-    const repo = await this.prisma.repo.findUnique({ where: { id: repoId } });
-    if (!repo) throw new NotFoundException("Repository not found");
-    if (repo.userId !== userId) {
-      throw new ConflictException("Only the owner can disconnect a repository");
-    }
-
-    return this.prisma.repo.delete({ where: { id: repoId } });
+    await this.findOwn(repoId, userId);
+    const [repo] = await this.prisma.$transaction([
+      this.prisma.repo.update({ where: { id: repoId }, data: { disconnectedAt: new Date() } }),
+      this.prisma.codeEmbedding.deleteMany({ where: { repoId } }),
+    ]);
+    return repo;
   }
+
+  private async findOwn(repoId: string, userId: string) {
+    const repo = await this.prisma.repo.findUnique({ where: { id: repoId } });
+    if (!repo || repo.userId !== userId) throw new NotFoundException("Repository not found");
+    return repo;
+  }
+}
+
+function checkLevel(level: string): void {
+  if (!(AUTONOMY_LEVELS as readonly string[]).includes(level)) throw new BadRequestException(`Unknown autonomy level: ${level}`);
 }

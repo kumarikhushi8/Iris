@@ -2,51 +2,24 @@ import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../database/prisma.service";
 
 // Satisfies: FR-1
-// Creates or updates a User row from GitHub OAuth identity data.
-// Called by the frontend immediately after a successful NextAuth session
-// is established (see frontend/hooks/useUserSync.ts).
 @Injectable()
 export class UsersService {
+  /** GitHub id -> Iris id. Neither ever changes, and the site polls every few seconds. */
+  private readonly known = new Map<string, string>();
+
   constructor(private readonly prisma: PrismaService) {}
 
-  /**
-   * Upsert a user by their GitHub ID.
-   * Called every time a user signs in so that name/email stay fresh.
-   * Returns the full User record.
-   */
-  async upsert(params: {
-    githubId: string;
-    name?: string;
-    email?: string;
-  }) {
-    return this.prisma.user.upsert({
+  /** The Iris id for a GitHub account, creating the user on their first visit. */
+  async resolve(params: { githubId: string; name?: string; email?: string }): Promise<string> {
+    const cached = this.known.get(params.githubId);
+    if (cached) return cached;
+    const profile = { name: params.name, email: params.email };
+    const user = await this.prisma.user.upsert({
       where: { githubId: params.githubId },
-      create: {
-        githubId: params.githubId,
-        name: params.name,
-        email: params.email,
-        role: "developer",
-      },
-      update: {
-        name: params.name,
-        email: params.email,
-      },
+      create: { githubId: params.githubId, ...profile, role: "developer" },
+      update: profile,
     });
-  }
-
-  /**
-   * Find a user by their internal Iris UUID. Used by other modules
-   * to resolve the X-User-Id header into a full user record.
-   */
-  async findById(id: string) {
-    return this.prisma.user.findUnique({ where: { id } });
-  }
-
-  /**
-   * Find a user by their GitHub ID. Used during webhook processing
-   * to attribute actions to the right user.
-   */
-  async findByGithubId(githubId: string) {
-    return this.prisma.user.findUnique({ where: { githubId } });
+    this.known.set(params.githubId, user.id);
+    return user.id;
   }
 }

@@ -12,6 +12,8 @@ import { ObservabilityModule } from "./observability/observability.module";
 import { ReposModule } from "./repos/repos.module";
 import { UsersModule } from "./users/users.module";
 import { DashboardModule } from "./dashboard/dashboard.module";
+import { APP_GUARD } from "@nestjs/core";
+import { AuthGuard } from "./auth/auth.guard";
 import { PipelineModule } from "./pipeline/pipeline.module";
 
 // Phase 0 + Phase 1 modules wired. retrieval/, sandbox/, notification/
@@ -41,5 +43,6 @@ import { PipelineModule } from "./pipeline/pipeline.module";
     DashboardModule,
     PipelineModule,
   ],
+  providers: [{ provide: APP_GUARD, useClass: AuthGuard }],
 })
 export class AppModule {}
