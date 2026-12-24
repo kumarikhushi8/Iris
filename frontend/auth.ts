@@ -14,14 +14,14 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
   callbacks: {
     async jwt({ token, profile }) {
       if (profile) {
-        token.githubId = profile.id;
-        token.login = (profile as any).login;
+        token.githubId = String(profile.id);
+        token.login = String(profile.login);
       }
       return token;
     },
     async session({ session, token }) {
-      (session as any).githubId = token.githubId;
-      (session as any).login = token.login;
+      session.githubId = token.githubId;
+      session.login = token.login;
       return session;
     },
   },

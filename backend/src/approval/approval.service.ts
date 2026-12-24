@@ -19,9 +19,9 @@ export class ApprovalService {
     private readonly metrics: MetricsService,
   ) {}
 
-  async listPending() {
+  async listPending(userId: string) {
     return this.prisma.approval.findMany({
-      where: { decision: "pending" },
+      where: { decision: "pending", diagnosis: { build: { repo: { userId } } } },
       include: {
         diagnosis: {
           include: {
@@ -34,9 +34,10 @@ export class ApprovalService {
     });
   }
 
-  async getOne(approvalId: string) {
-    const approval = await this.prisma.approval.findUnique({
-      where: { id: approvalId },
+  async getOne(approvalId: string, userId: string) {
+    // Scoped in the query, so another user's approval is simply "not found".
+    const approval = await this.prisma.approval.findFirst({
+      where: { id: approvalId, diagnosis: { build: { repo: { userId } } } },
       include: {
         diagnosis: {
           include: {
@@ -50,8 +51,8 @@ export class ApprovalService {
     return approval;
   }
 
-  async reject(approvalId: string, reviewerId?: string) {
-    const approval = await this.getOne(approvalId);
+  async reject(approvalId: string, reviewerId: string) {
+    const approval = await this.getOne(approvalId, reviewerId);
     if (approval.decision !== "pending") {
       throw new BadRequestException(`Approval already has decision: ${approval.decision}`);
     }
@@ -63,8 +64,8 @@ export class ApprovalService {
     });
   }
 
-  async requestChanges(approvalId: string, reviewerId?: string) {
-    const approval = await this.getOne(approvalId);
+  async requestChanges(approvalId: string, reviewerId: string) {
+    const approval = await this.getOne(approvalId, reviewerId);
     if (approval.decision !== "pending") {
       throw new BadRequestException(`Approval already has decision: ${approval.decision}`);
     }
@@ -76,16 +77,31 @@ export class ApprovalService {
 
   /**
    * The only code path in the entire system that can result in a pull
-   * request. Requires the Approval to be "pending" (never re-approve an
+   * request, and only for draft_pr_eligible repos. Requires the Approval to be "pending" (never re-approve an
    * already-decided record), then flips it to "approved" BEFORE calling
    * GitHub, so a crash mid-PR-creation never leaves an ambiguous state
    * where GitHub was called without a matching approved record.
    */
-  async approve(approvalId: string, reviewerId?: string): Promise<{ prUrl: string }> {
-    const approval = await this.getOne(approvalId);
+  async approve(approvalId: string, reviewerId: string): Promise<{ prUrl: string | null }> {
+    const approval = await this.getOne(approvalId, reviewerId);
     if (approval.decision !== "pending") {
       throw new BadRequestException(`Approval already has decision: ${approval.decision}`);
     }
+
+    // FR-2: a comment_only repo never receives code from Iris. The reviewer's
+    // decision is still recorded (it feeds accuracy), but no branch or pull
+    // request is created. Anything other than an explicit draft_pr_eligible
+    // is treated as comment_only, so an unexpected value fails safe.
+    if (approval.diagnosis.build.repo.autonomyLevel !== "draft_pr_eligible") {
+      await this.prisma.approval.update({
+        where: { id: approvalId },
+        data: { decision: "approved", reviewerId, reviewedAt: new Date() },
+      });
+      this.metrics.approvalsTotal.inc({ decision: "approved" });
+      this.logger.log(`Approval ${approvalId} recorded; repo is comment_only, so no PR was opened`);
+      return { prUrl: null };
+    }
+
     if (!approval.diagnosis.proposedDiff) {
       throw new BadRequestException("Diagnosis has no proposed diff to apply");
     }
