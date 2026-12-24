@@ -3,7 +3,7 @@
 // key block is redacted before it is ever written to the database —
 // verified with a unit test per pattern in common/redact-secrets.ts"
 
-import { redactSecrets } from "./redact-secrets";
+import { redactSecrets, redactSecretsInCode } from "./redact-secrets";
 
 describe("redactSecrets", () => {
   // ── GitHub tokens ─────────────────────────────────────────────────────────
@@ -194,5 +194,34 @@ describe("redactSecrets", () => {
     expect(result).not.toContain("AKIA1234");
     expect(result).not.toContain(slackPrefix);
     expect(result).not.toContain(stripePrefix);
+  });
+
+  // ── Values that used to get through ───────────────────────────────────────
+  it.each([
+    ["a database password", "DATABASE_URL=postgres://admin:Sup3rS3cret@db.host/app", "Sup3rS3cret"],
+    ["a password containing @ or /", "redis://:p@ss/w0rd@cache:6379", "ss/w0rd"],
+    ["a Google API key", "using AIzaSyA1234567890abcdefghijklmnopqrstuv", "AIzaSy"],
+    ["an OpenAI key", "key sk-proj-abcdEFGH1234567890abcdEFGH1234567890 rejected", "sk-proj"],
+    ["a Groq key", "gsk_abcdEFGH1234567890abcdEFGH1234567890abcdEFGH12345678", "gsk_"],
+    ["a GitHub OAuth token", "remote: gho_" + "a1".repeat(18), "gho_"],
+    ["a JWT", "got eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9P", "eyJhbGci"],
+  ])("redacts %s", (_name, input, secret) => expect(redactSecrets(input)).not.toContain(secret));
+
+  it("keeps URLs without a password, and emails, readable", () => {
+    const input = "see https://github.com/me/app/pull/1 or mail me@example.com at http://localhost:3000/a@b";
+    expect(redactSecrets(input)).toBe(input);
+  });
+});
+
+describe("redactSecretsInCode", () => {
+  it("redacts secrets written into source", () => {
+    const code = `const stripe = "sk_live_${"a".repeat(24)}";\nconst password = "hunter2hunter2";\nconst db = "mysql://root:toor1234@db/x";`;
+    const out = redactSecretsInCode(code);
+    for (const secret of ["sk_live_a", "hunter2", "toor1234"]) expect(out).not.toContain(secret);
+  });
+
+  it("leaves ordinary code alone, so a diff written against it still applies", () => {
+    const code = "const token = getSessionToken(req);\nauth: authMiddleware,\nconst secret = process.env.JWT_SECRET;\nif (password === confirmPassword) {}\nconst handler = createReallyLongDescriptiveFunctionNameForThisTest;";
+    expect(redactSecretsInCode(code)).toBe(code);
   });
 });

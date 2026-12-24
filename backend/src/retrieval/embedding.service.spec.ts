@@ -90,4 +90,19 @@ describe("EmbeddingService", () => {
       expect(mockPrismaService.$queryRaw).not.toHaveBeenCalled();
     });
   });
+
+  it("asks a live model for vectors the size of the database column", async () => {
+    mockConfigService.get.mockImplementation((key) => ({ SEMANTIC_RETRIEVAL_ENABLED: "true", GEMINI_API_KEY: "real_key" })[key as string]);
+    mockPrismaService.$queryRaw.mockResolvedValue([]);
+    const fetchMock = jest.spyOn(global, "fetch").mockResolvedValue({
+      ok: true, json: async () => ({ embedding: { values: Array(768).fill(0.1) } }),
+    } as any);
+    await new EmbeddingService(prisma, config).retrieveSimilar("repo1", "error in cart");
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    fetchMock.mockRestore();
+    expect(url).toContain("/gemini-embedding-2:embedContent");
+    expect(url).not.toContain("real_key"); // keys in URLs end up in access logs
+    expect(JSON.parse(init.body as string).output_dimensionality).toBe(768);
+    expect(mockPrismaService.$queryRaw).toHaveBeenCalled();
+  });
 });
