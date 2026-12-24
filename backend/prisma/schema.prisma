@@ -20,8 +20,9 @@ model User {
   role      String   @default("developer") // "developer" | "reviewer" | "admin"
   createdAt DateTime @default(now()) @map("created_at")
 
-  repos     Repo[]
-  approvals Approval[]
+  repos          Repo[]
+  approvals      Approval[]
+  evaluationRuns EvaluationRun[]
 
   @@map("users")
 }
@@ -36,6 +37,7 @@ model Repo {
   installationId String   @map("installation_id")
   autonomyLevel  String   @default("comment_only") @map("autonomy_level") // "comment_only" | "draft_pr_eligible"
   createdAt      DateTime @default(now()) @map("created_at")
+  disconnectedAt DateTime? @map("disconnected_at") // set = no longer watched; history is kept
 
   user       User            @relation(fields: [userId], references: [id])
   builds     Build[]
@@ -55,6 +57,8 @@ model Build {
   durationMs Int?      @map("duration_ms")
   startedAt  DateTime  @default(now()) @map("started_at")
   finishedAt DateTime? @map("finished_at")
+  githubRunId       String? @map("github_run_id")
+  pullRequestNumber Int?    @map("pull_request_number")
 
   repo       Repo            @relation(fields: [repoId], references: [id])
   diagnosis  Diagnosis?
@@ -75,12 +79,14 @@ model Diagnosis {
   proposedDiff String?  @map("proposed_diff") @db.Text
   confidence Float?
   retryCount Int      @default(0) @map("retry_count")
-  status     String   @default("diagnosing") // "diagnosing" | "validating" | "awaiting_approval" | "approved" | "rejected" | "inconclusive"
+  status     String   @default("diagnosing") // "diagnosing" | "validating" | "awaiting_approval" | "approved" | "rejected" | "inconclusive" | "no_fix" | "untested" (no sandbox) | "error"
+  logExcerpt String?  @map("log_excerpt") @db.Text // redacted; lets a later evaluation replay the failure
   createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at")
 
   build       Build        @relation(fields: [buildId], references: [id])
   sandboxRuns SandboxRun[]
-  approval    Approval?
+  approvals   Approval[] // one per decision; the newest is the current one
 
   @@index([status])
   @@map("diagnoses")
@@ -91,7 +97,7 @@ model Diagnosis {
 model SandboxRun {
   id          String   @id @default(uuid())
   diagnosisId String   @map("diagnosis_id")
-  result      String   // "pass" | "fail" | "timeout"
+  result      String   // "pass" | "fail" | "timeout" | "patch_failed" | "unavailable"
   testLog     String?  @map("test_log") @db.Text
   durationMs  Int?     @map("duration_ms")
   createdAt   DateTime @default(now()) @map("created_at")
@@ -106,16 +112,20 @@ model SandboxRun {
 // See backend-schema.md "approvals" (Phase 4)
 model Approval {
   id          String    @id @default(uuid())
-  diagnosisId String    @unique @map("diagnosis_id")
+  diagnosisId String    @map("diagnosis_id")
   reviewerId  String?   @map("reviewer_id")
   decision    String    @default("pending") // "pending" | "approved" | "changes_requested" | "rejected"
   prUrl       String?   @map("pr_url")
   reviewedAt  DateTime? @map("reviewed_at")
+  note        String?   @db.Text // what the reviewer asked for with "changes_requested"
+  decidedDiff String?   @map("decided_diff") @db.Text // the diff as it was when decided
+  createdAt   DateTime  @default(now()) @map("created_at")
 
   diagnosis Diagnosis @relation(fields: [diagnosisId], references: [id])
   reviewer  User?     @relation(fields: [reviewerId], references: [id])
 
   @@index([decision])
+  @@index([diagnosisId])
   @@map("approvals")
 }
 
@@ -146,4 +156,19 @@ model EvaluationSet {
   build Build @relation(fields: [buildId], references: [id])
 
   @@map("evaluation_set")
+}
+
+// -- evaluation_runs ----------------------------------------------------------
+// One row per time the current pipeline was scored against the evaluation set.
+model EvaluationRun {
+  id      String   @id @default(uuid())
+  userId  String   @map("user_id")
+  total   Int
+  matched Int
+  ranAt   DateTime @default(now()) @map("ran_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, ranAt])
+  @@map("evaluation_runs")
 }

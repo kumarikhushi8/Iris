@@ -7,11 +7,10 @@ import { BuildFailureJobPayload } from "../queue/build-failure.job";
 import { PrismaService } from "../database/prisma.service";
 import { GithubService } from "../github/github.service";
 import { AI_PROVIDER } from "../ai/ai.module";
-import type { AiProvider, DiagnosisResult } from "../ai/ai-provider.interface";
+import type { AiProvider, DiagnosisResult, FixAttempt } from "../ai/ai-provider.interface";
 import { LogNormalizationService } from "../retrieval/log-normalization.service";
-import { StructuralRetrievalService } from "../retrieval/structural-retrieval.service";
+import { DiagnosisContextService } from "../retrieval/diagnosis-context.service";
 import { InfraClassifierService } from "../retrieval/infra-classifier.service";
-import { EmbeddingService } from "../retrieval/embedding.service";
 import { SandboxExecutorService } from "../sandbox/sandbox-executor.service";
 import { redactSecrets } from "../common/redact-secrets";
 import { MetricsService } from "../observability/metrics.service";
@@ -24,6 +23,18 @@ import { NotificationService } from "../notification/notification.service";
 // on exhaustion, mark inconclusive. No fix is ever posted as a pull
 // request here (that requires human approval, Phase 4, FR-17) -- this
 // worker only ever comments, regardless of outcome.
+//
+// A job can run more than once (the queue retries it, or a worker dies), so
+// every step here is safe to repeat.
+type Outcome = "validated" | "inconclusive" | "no_fix_proposed" | "untested";
+
+const DIAGNOSIS_STATUS: Record<Outcome, string> = {
+  validated: "awaiting_approval",
+  inconclusive: "inconclusive",
+  no_fix_proposed: "no_fix",
+  untested: "untested",
+};
+
 @Processor(BUILD_FAILURE_QUEUE)
 export class BuildFailureProcessor extends WorkerHost {
   private readonly logger = new Logger(BuildFailureProcessor.name);
@@ -33,9 +44,8 @@ export class BuildFailureProcessor extends WorkerHost {
     private readonly prisma: PrismaService,
     private readonly github: GithubService,
     private readonly logNormalization: LogNormalizationService,
-    private readonly structuralRetrieval: StructuralRetrievalService,
     private readonly infraClassifier: InfraClassifierService,
-    private readonly embedding: EmbeddingService,
+    private readonly context: DiagnosisContextService,
     private readonly sandbox: SandboxExecutorService,
     private readonly config: ConfigService,
     private readonly metrics: MetricsService,
@@ -47,155 +57,101 @@ export class BuildFailureProcessor extends WorkerHost {
   }
 
   async process(job: Job<BuildFailureJobPayload>): Promise<void> {
-    const data = job.data;
+    try {
+      await this.diagnose(job.data);
+    } catch (err) {
+      const attempts = job.opts?.attempts ?? 1;
+      const left = attempts - (job.attemptsMade + 1);
+      this.logger.error(`Diagnosis failed (${left} queue attempts left): ${(err as Error).message}`, (err as Error).stack);
+      if (left <= 0) await this.giveUp(job.data, err as Error);
+      throw err; // the queue schedules the next attempt
+    }
+  }
+
+  private async diagnose(data: BuildFailureJobPayload): Promise<void> {
     const processingStart = Date.now();
     this.logger.log(`Diagnosing failed build ${data.owner}/${data.repo}@${data.commitSha}`);
 
-    const build = await this.prisma.build.findFirst({
-      where: { repoId: data.repoDbId, commitSha: data.commitSha },
-      orderBy: { startedAt: "desc" },
-    });
+    const build = await this.findBuild(data);
     if (!build) {
       this.logger.warn("No matching build row found; skipping");
+      return;
+    }
+    if (build.diagnosis && !["diagnosing", "validating"].includes(build.diagnosis.status)) {
+      this.logger.warn(`Build ${build.id} is already diagnosed (${build.diagnosis.status}); skipping`);
       return;
     }
 
     await this.prisma.build.update({ where: { id: build.id }, data: { status: "diagnosing" } });
 
     // --- Step 1: gather context (FR-8, FR-9) --------------------------------
-    let logExcerpt: string;
-    try {
-      const logsUrl = await this.github.getWorkflowRunLogsUrl(
-        data.installationId,
-        data.owner,
-        data.repo,
-        data.runId,
-      );
-      logExcerpt = await this.logNormalization.fetchAndNormalize(logsUrl);
-    } catch (err) {
-      this.logger.warn(`Log retrieval failed, falling back to minimal context: ${(err as Error).message}`);
-      logExcerpt = redactSecrets(
-        `Workflow run ${data.runId} failed on branch ${data.branch}. Log retrieval failed: ${(err as Error).message}`,
-      );
-    }
+    const logExcerpt = (data.revision && build.diagnosis?.logExcerpt) || (await this.readLog(data));
+    const diagnosis = await this.prisma.diagnosis.upsert({
+      where: { buildId: build.id },
+      create: { buildId: build.id, status: "diagnosing", logExcerpt },
+      update: { status: "diagnosing", logExcerpt, retryCount: 0 },
+    });
 
     // FR-11: Pre-AI infra classifier — short-circuit if the log matches a
     // known infrastructure failure pattern (OOM, disk, DNS, runner issues).
     // No AI token is spent; we post a targeted comment and mark inconclusive.
     const infraCheck = this.infraClassifier.classify(logExcerpt);
-    if (infraCheck.isInfra) {
-      const diagInfra = await this.prisma.diagnosis.create({
-        data: { buildId: build.id, status: "inconclusive", fixType: "infra",
-                rootCause: infraCheck.reason, confidence: 1.0 },
+    if (infraCheck.isInfra && !data.revision) {
+      await this.prisma.diagnosis.update({
+        where: { id: diagnosis.id },
+        data: { status: "inconclusive", fixType: "infra", rootCause: infraCheck.reason, confidence: 1.0 },
       });
       await this.prisma.build.update({ where: { id: build.id }, data: { status: "failed" } });
-      if (data.pullRequestNumber) {
-        const repo = await this.prisma.repo.findUnique({ where: { id: data.repoDbId } });
-        if (repo) {
-          await this.github.postComment(
-            data.installationId, data.owner, data.repo, data.pullRequestNumber,
-            this.formatInfraComment(infraCheck.reason),
-          );
-        }
-      }
-      this.metrics.diagnosesTotal.inc({ outcome: "infra" });
-      this.metrics.diagnosisLatency.observe((Date.now() - processingStart) / 1000);
-      this.logger.log(`Infra failure short-circuit for build ${build.id}: ${infraCheck.reason}`);
+      await this.comment(data, this.formatInfraComment(infraCheck.reason));
+      this.finish("infra", processingStart);
       return;
     }
 
-    // FR-9: Structural retrieval — find files the log references by path.
-    const referencedFiles = this.structuralRetrieval.findReferencedFiles(logExcerpt);
-    const relevantCode: Array<{ filePath: string; content: string }> = [];
-    for (const filePath of referencedFiles) {
-      const content = await this.github.getFileContent(
-        data.installationId,
-        data.owner,
-        data.repo,
-        filePath,
-        data.commitSha,
-      );
-      if (content) {
-        this.logger.log(`Fetched ${content.length} chars of code from ${filePath}`);
-        relevantCode.push({ filePath, content });
-      }
-    }
-
-    // FR-9 (semantic): if structural retrieval found nothing, fall back to
-    // pgvector nearest-neighbour search over indexed embeddings.
-    if (relevantCode.length === 0) {
-      const semanticResults = await this.embedding.retrieveSimilar(data.repoDbId, logExcerpt);
-      relevantCode.push(...semanticResults);
-      if (semanticResults.length > 0) {
-        this.logger.log(`Structural retrieval found 0 files; using ${semanticResults.length} semantic result(s)`);
-      }
-    }
-
-    const diagnosis = await this.prisma.diagnosis.create({
-      data: { buildId: build.id, status: "diagnosing" },
-    });
+    const relevantCode = await this.context.findCode(data, logExcerpt);
 
     // --- Steps 2-3: diagnose, validate in sandbox, retry on failure ---------
     // (FR-10, FR-12, FR-13, FR-14)
-    let attempt = 0;
-    let finalDiagnosisResult: DiagnosisResult | null = null;
-    let finalOutcome: "validated" | "inconclusive" | "no_fix_proposed" = "no_fix_proposed";
-    let previousFailure: string | undefined;
+    const previousAttempts: FixAttempt[] = data.revision
+      ? [{ diff: data.revision.diff, failure: "The tests passed, but the reviewer asked for changes." }]
+      : [];
+    let result: DiagnosisResult | null = null;
+    let outcome: Outcome = "inconclusive";
+    let tried = 0;
 
-    await this.prisma.build.update({ where: { id: build.id }, data: { status: "diagnosing" } });
-
-        while (attempt <= this.maxRetries) {
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       this.logger.log(`Attempt ${attempt + 1}/${this.maxRetries + 1}: calling AI provider "${this.ai.name}"...`);
-      let diagnosisResult: DiagnosisResult;
-      try {
-        diagnosisResult = await this.ai.diagnose({
-          errorSignature: "unknown",
-          logExcerpt,
-          relevantCode,
-          previousAttemptFailure: previousFailure,
-        });
-        this.logger.log(`AI provider responded (confidence: ${diagnosisResult.confidence})`);
-      } catch (err) {
-        this.logger.error(`AI provider call failed: ${(err as Error).message}`, (err as Error).stack);
-        throw err;
-      }
-      finalDiagnosisResult = diagnosisResult;
-
-            await this.prisma.diagnosis.update({
-        where: { id: diagnosis.id },
-        data: {
-          rootCause: diagnosisResult.rootCause,
-          fixType: diagnosisResult.fixType,
-          proposedDiff: diagnosisResult.proposedDiff,
-          confidence: diagnosisResult.confidence,
-          retryCount: attempt,
-        },
+      result = await this.ai.diagnose({
+        errorSignature: "unknown",
+        logExcerpt,
+        relevantCode,
+        previousAttempts: [...previousAttempts],
+        reviewerNote: data.revision?.note ?? undefined,
       });
+      this.logger.log(`AI provider responded (confidence: ${result.confidence})`);
 
       // FR-11: infra-classified or diff-less diagnoses are never sandboxed --
       // there is nothing to validate, only to report.
-      if (!diagnosisResult.proposedDiff || diagnosisResult.fixType === "infra") {
-        finalOutcome = "no_fix_proposed";
+      const hasFix = !!result.proposedDiff && result.fixType !== "infra";
+      await this.prisma.diagnosis.update({
+        where: { id: diagnosis.id },
+        data: {
+          rootCause: result.rootCause,
+          fixType: result.fixType,
+          proposedDiff: result.proposedDiff,
+          confidence: result.confidence,
+          retryCount: attempt,
+          ...(hasFix && { status: "validating" }),
+        },
+      });
+      if (!hasFix) {
+        outcome = "no_fix_proposed";
         break;
       }
-
-      const targetFile = this.parseTargetFile(diagnosisResult.proposedDiff) ?? referencedFiles[0];
-      if (!targetFile) {
-        this.logger.warn("Could not determine target file for proposed diff; skipping sandbox validation");
-        finalOutcome = "no_fix_proposed";
-        break;
-      }
-
-      await this.prisma.diagnosis.update({ where: { id: diagnosis.id }, data: { status: "validating" } });
 
       const sandboxResult = await this.sandbox.runTests(
-        data.installationId,
-        data.owner,
-        data.repo,
-        data.commitSha,
-        { filePath: targetFile, diff: diagnosisResult.proposedDiff },
+        data.installationId, data.owner, data.repo, data.commitSha, result.proposedDiff!,
       );
-
+      tried++;
       await this.prisma.sandboxRun.create({
         data: {
           diagnosisId: diagnosis.id,
@@ -206,90 +162,133 @@ export class BuildFailureProcessor extends WorkerHost {
       });
 
       if (sandboxResult.result === "pass") {
-        finalOutcome = "validated";
+        outcome = "validated";
+        break;
+      }
+      if (sandboxResult.result === "unavailable") {
+        // Another fix would not get tested either.
+        this.logger.error(`Sandbox unavailable: ${sandboxResult.testLog}`);
+        outcome = "untested";
         break;
       }
 
       this.logger.log(`Sandbox validation ${sandboxResult.result} on attempt ${attempt + 1}/${this.maxRetries + 1}`);
-      previousFailure = sandboxResult.testLog;
-      attempt++;
+      previousAttempts.push({ diff: result.proposedDiff!, failure: sandboxResult.testLog });
       // Back to thinking: lets GET /pipeline/current show the retry as it happens.
       await this.prisma.diagnosis.update({
         where: { id: diagnosis.id },
-        data: { status: "diagnosing", retryCount: Math.min(attempt, this.maxRetries) },
+        data: { status: "diagnosing", retryCount: Math.min(attempt + 1, this.maxRetries) },
       });
     }
 
-        if (finalOutcome === "validated") {
-      await this.prisma.diagnosis.update({ where: { id: diagnosis.id }, data: { status: "awaiting_approval" } });
-      // Satisfies: FR-15 -- every validated fix gets a pending Approval
-      // record the moment it's ready for review, not just a status flag.
-      await this.prisma.approval.create({
-        data: { diagnosisId: diagnosis.id, decision: "pending" },
-      });
+    const saveStatus = this.prisma.diagnosis.update({
+      where: { id: diagnosis.id },
+      data: { status: DIAGNOSIS_STATUS[outcome] },
+    });
+    if (outcome === "validated") {
+      // Satisfies: FR-15 -- every validated fix gets a pending Approval record,
+      // together with the status, so a repeated job can never add a second one.
+      await this.prisma.$transaction([
+        saveStatus,
+        this.prisma.approval.create({ data: { diagnosisId: diagnosis.id, decision: "pending" } }),
+      ]);
+    } else {
+      await saveStatus;
+    }
+    await this.prisma.build.update({ where: { id: build.id }, data: { status: "failed" } });
 
+    if (outcome === "validated") {
       // FR-19: Notify human reviewers based on confidence threshold
       await this.notification.notifyReviewers({
         diagnosisId: diagnosis.id,
         repoName: data.repo,
         pullRequestNumber: data.pullRequestNumber ?? undefined,
         branch: data.branch,
-        confidence: finalDiagnosisResult!.confidence,
+        confidence: result!.confidence,
       });
-    } else if (attempt > this.maxRetries) {
-      finalOutcome = "inconclusive";
-      await this.prisma.diagnosis.update({ where: { id: diagnosis.id }, data: { status: "inconclusive" } });
-    } else {
-      await this.prisma.diagnosis.update({ where: { id: diagnosis.id }, data: { status: "awaiting_approval" } });
     }
 
     // --- Step 4: surface the result (comment-only, always) -----------------
     // Human approval (Phase 4, FR-15-18) is required before any fix can be
     // proposed as a pull request. This worker never opens one.
-    const repo = await this.prisma.repo.findUnique({ where: { id: data.repoDbId } });
-    if (data.pullRequestNumber && repo && finalDiagnosisResult) {
-      const body = this.formatComment(finalOutcome, finalDiagnosisResult, attempt);
-      await this.github.postComment(
-        data.installationId,
-        data.owner,
-        data.repo,
-        data.pullRequestNumber,
-        body,
+    await this.comment(data, this.formatComment(outcome, result!, tried));
+    this.finish(outcome, processingStart);
+    this.logger.log(`Diagnosis ${diagnosis.id} completed with outcome "${outcome}" for build ${build.id}`);
+  }
+
+  private findBuild(data: BuildFailureJobPayload) {
+    const include = { diagnosis: true };
+    if (data.buildId) return this.prisma.build.findUnique({ where: { id: data.buildId }, include });
+    // Jobs queued by a version that did not send buildId yet.
+    return this.prisma.build.findFirst({
+      where: { repoId: data.repoDbId, commitSha: data.commitSha },
+      orderBy: { startedAt: "desc" },
+      include,
+    });
+  }
+
+  private async readLog(data: BuildFailureJobPayload): Promise<string> {
+    try {
+      const url = await this.github.getWorkflowRunLogsUrl(data.installationId, data.owner, data.repo, data.runId);
+      return await this.logNormalization.fetchAndNormalize(url);
+    } catch (err) {
+      this.logger.warn(`Log retrieval failed, falling back to minimal context: ${(err as Error).message}`);
+      return redactSecrets(
+        `Workflow run ${data.runId} failed on branch ${data.branch}. Log retrieval failed: ${(err as Error).message}`,
       );
     }
-
-    await this.prisma.build.update({ where: { id: build.id }, data: { status: "failed" } });
-    this.metrics.diagnosesTotal.inc({ outcome: finalOutcome });
-    this.metrics.diagnosisLatency.observe((Date.now() - processingStart) / 1000);
-    this.logger.log(`Diagnosis ${diagnosis.id} completed with outcome "${finalOutcome}" for build ${build.id}`);
   }
 
-  private parseTargetFile(diff: string): string | null {
-    const match = diff.match(/^\+\+\+ (?:b\/)?(.+)$/m);
-    return match ? match[1].trim() : null;
+  /** Out of retries: close the build with the reason, rather than leaving it "diagnosing" forever. */
+  private async giveUp(data: BuildFailureJobPayload, cause: Error): Promise<void> {
+    try {
+      const build = await this.findBuild(data);
+      if (!build) return;
+      const closed = { status: "error", rootCause: `Iris could not finish this one: ${redactSecrets(cause.message).slice(0, 500)}` };
+      await this.prisma.diagnosis.upsert({
+        where: { buildId: build.id },
+        create: { buildId: build.id, ...closed },
+        update: closed,
+      });
+      await this.prisma.build.update({ where: { id: build.id }, data: { status: "failed" } });
+      this.metrics.diagnosesTotal.inc({ outcome: "error" });
+    } catch (err) {
+      this.logger.error(`Could not record the failed diagnosis: ${(err as Error).message}`);
+    }
   }
 
-  private formatComment(
-    outcome: "validated" | "inconclusive" | "no_fix_proposed",
-    diagnosisResult: DiagnosisResult,
-    retries: number,
-  ): string {
-    const header = "**🤖 Iris diagnosis** — a validated fix is awaiting your review in the [Iris approval queue](/)";
-    const base = [
+  /** The result is already saved, so a comment that can't be posted must not undo it. */
+  private async comment(data: BuildFailureJobPayload, body: string): Promise<void> {
+    if (!data.pullRequestNumber) return;
+    try {
+      await this.github.postComment(data.installationId, data.owner, data.repo, data.pullRequestNumber, body);
+    } catch (err) {
+      this.logger.warn(`Could not comment on PR #${data.pullRequestNumber}: ${(err as Error).message}`);
+    }
+  }
+
+  private finish(outcome: string, startedAt: number): void {
+    this.metrics.diagnosesTotal.inc({ outcome });
+    this.metrics.diagnosisLatency.observe((Date.now() - startedAt) / 1000);
+  }
+
+  private formatComment(outcome: Outcome, diagnosisResult: DiagnosisResult, tried: number): string {
+    const site = this.config.get<string>("FRONTEND_URL")?.replace(/\/+$/, "");
+    const queue = site ? `[Iris approval queue](${site}/approvals)` : "Iris approval queue";
+    const status: Record<Outcome, string> = {
+      validated: `✅ A fix was applied in an isolated sandbox and your tests passed. Review it in the ${queue}.`,
+      inconclusive: `⚠️ Iris tried ${tried} ${tried === 1 ? "fix" : "fixes"} in the sandbox and none passed your tests. This one needs a person.`,
+      no_fix_proposed: "ℹ️ Iris has no safe fix to suggest for this failure.",
+      untested: "⚠️ Iris found a possible fix, but it could not be tested because the sandbox is not available, so it is not being suggested.",
+    };
+    return [
+      "**🤖 Iris diagnosis**",
+      "",
       `**Likely cause:** ${diagnosisResult.rootCause}`,
       `**Category:** ${diagnosisResult.fixType}`,
       `**Confidence:** ${(diagnosisResult.confidence * 100).toFixed(0)}%`,
-    ];
-
-    if (outcome === "validated") {
-      base.push(`**Fix status:** ✅ A proposed fix was applied and validated in an isolated sandbox — tests pass. Review it in the Iris approval queue.`);
-    } else if (outcome === "inconclusive") {
-      base.push(`**Fix status:** ⚠️ ${retries} proposed fix attempt(s) failed sandbox validation. Marked inconclusive — manual review needed.`);
-    } else {
-      base.push(`**Fix status:** ℹ️ No automated fix was attempted for this failure type.`);
-    }
-
-    return [header, "", ...base].join("\n");
+      `**Fix status:** ${status[outcome]}`,
+    ].join("\n");
   }
 
   private formatInfraComment(reason: string): string {
