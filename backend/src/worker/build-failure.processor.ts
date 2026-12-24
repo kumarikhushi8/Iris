@@ -213,6 +213,11 @@ export class BuildFailureProcessor extends WorkerHost {
       this.logger.log(`Sandbox validation ${sandboxResult.result} on attempt ${attempt + 1}/${this.maxRetries + 1}`);
       previousFailure = sandboxResult.testLog;
       attempt++;
+      // Back to thinking: lets GET /pipeline/current show the retry as it happens.
+      await this.prisma.diagnosis.update({
+        where: { id: diagnosis.id },
+        data: { status: "diagnosing", retryCount: Math.min(attempt, this.maxRetries) },
+      });
     }
 
         if (finalOutcome === "validated") {

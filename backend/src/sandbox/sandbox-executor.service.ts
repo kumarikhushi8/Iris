@@ -9,7 +9,7 @@ import * as crypto from "crypto";
 import * as tar from "tar-stream";
 import * as Diff from "diff";
 import { GithubService } from "../github/github.service";
-import { getSandboxRuntimeConfig } from "./sandbox-runtime.config";
+import { getSandboxRuntimeConfig, SandboxRuntimeConfig } from "./sandbox-runtime.config";
 import { MetricsService } from "../observability/metrics.service";
 
 // Satisfies: FR-12, FR-14
@@ -17,7 +17,8 @@ import { MetricsService } from "../observability/metrics.service";
 // limited Docker container and actually runs its test command -- no fix
 // or diagnosis is ever trusted without having been executed here first.
 //
-// Isolation posture for this phase: hardened Docker with --network none,
+// Isolation posture for this phase: hardened Docker, tests run with --network none
+// (dependencies are installed first, networked but with scripts disabled),
 // enforced CPU/memory/time limits, and kernel-level isolation via gVisor
 // (--runtime=runsc) to prevent container escape exploits.
 
@@ -39,8 +40,8 @@ export class SandboxExecutorService {
 
   /**
    * Fetches the repo at `commitSha`, extracts it to a disposable temp
-   * directory, and runs `npm install && npm test` inside an isolated
-   * container. No patch application yet (that's step 3b) -- this proves
+   * directory, installs dependencies, then runs `npm test` in a container
+   * with no network. No patch application yet (that's step 3b) -- this proves
    * the isolation and execution path works end to end first.
    */
   async runTests(
@@ -80,33 +81,25 @@ export class SandboxExecutorService {
         this.logger.log(`Patch applied cleanly to ${patch.filePath}`);
       }
 
-      const containerName = `iris-sandbox-${crypto.randomUUID()}`;
-      const dockerArgs = [
-        "run",
-        "--rm",
-        "--name", containerName,
-        "--network", "none",
-        "--memory", `${runtimeConfig.memoryLimitMb}m`,
-        "--cpus", runtimeConfig.cpuLimit,
-      ];
-      
-      if (process.platform === "linux") {
-        dockerArgs.push("--runtime", "runsc");
-      }
-
-      dockerArgs.push(
-        "-v", `${workDir}:/workspace`,
-        "-w", "/workspace",
-        runtimeConfig.image,
-        "sh", "-c", "npm install --no-audit --no-fund && npm test"
-      );
-
-      this.logger.log(`Running sandbox container ${containerName} (limits: ${runtimeConfig.memoryLimitMb}MB, ${runtimeConfig.cpuLimit} CPU, ${runtimeConfig.maxRuntimeMs}ms max)`);
-      const { exitCode, output, timedOut } = await this.runDockerProcess(
-        dockerArgs,
+      // Two containers, because the two steps need opposite things. Installing
+      // needs the registry but must not run repo code; testing runs repo code
+      // but must not have a network. --ignore-scripts keeps install hooks out
+      // of the networked step, and `npm rebuild` runs them in the sealed one.
+      const install = await this.runContainer(
+        workDir,
+        runtimeConfig,
+        "bridge",
+        "if [ -f package-lock.json ]; then npm ci --ignore-scripts --no-audit --no-fund; else npm install --ignore-scripts --no-audit --no-fund; fi",
         runtimeConfig.maxRuntimeMs,
-        containerName,
       );
+      const remainingMs = Math.max(1000, runtimeConfig.maxRuntimeMs - (Date.now() - start));
+      const run =
+        install.timedOut || install.exitCode !== 0
+          ? install
+          : await this.runContainer(workDir, runtimeConfig, "none", "npm rebuild && npm test", remainingMs);
+
+      const { exitCode, timedOut } = run;
+      const output = run === install ? install.output : `${install.output}\n${run.output}`;
       const durationMs = Date.now() - start;
 
       const result: SandboxResult["result"] = timedOut ? "timeout" : exitCode === 0 ? "pass" : "fail";
@@ -117,6 +110,33 @@ export class SandboxExecutorService {
     } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
     }
+  }
+
+  private runContainer(
+    workDir: string,
+    limits: SandboxRuntimeConfig,
+    network: "bridge" | "none",
+    command: string,
+    timeoutMs: number,
+  ) {
+    const containerName = `iris-sandbox-${crypto.randomUUID()}`;
+    const args = [
+      "run",
+      "--rm",
+      "--name", containerName,
+      "--network", network,
+      "--memory", `${limits.memoryLimitMb}m`,
+      "--cpus", limits.cpuLimit,
+      ...(process.platform === "linux" ? ["--runtime", "runsc"] : []),
+      "-v", `${workDir}:/workspace`,
+      "-w", "/workspace",
+      limits.image,
+      "sh", "-c", command,
+    ];
+    this.logger.log(
+      `Running sandbox container ${containerName} (network: ${network}, ${limits.memoryLimitMb}MB, ${limits.cpuLimit} CPU, ${timeoutMs}ms max)`,
+    );
+    return this.runDockerProcess(args, timeoutMs, containerName);
   }
 
   private applyPatch(

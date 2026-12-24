@@ -113,7 +113,7 @@ All relational data and vector embeddings live in a single PostgreSQL instance e
 
 Iris reads, executes, and proposes changes to real source code, so its security posture is treated as a first-class part of the design, not an afterthought:
 
-- **The sandbox is itself an attack surface.** It runs untrusted repository code, so it uses a hardened container runtime (gVisor), no network access by default, and strict resource limits, with full destruction after every run.
+- **The sandbox is itself an attack surface.** It runs untrusted repository code, so it uses a hardened container runtime (gVisor), no network access by default, and strict resource limits, with full destruction after every run. Dependencies are installed first in a separate container that has a network but runs no package scripts; the repository's own code only ever runs in the one without a network.
 - **Repository content is data, never instructions.** Adversarial text embedded in code or logs (prompt injection) cannot expand the AI agent's tool permissions, which are fixed at the start of a run.
 - **Secrets never leave unredacted.** All logs and code are scrubbed for credentials before storage or transmission to any model.
 - **Nothing merges without a human.** Autonomy configuration controls whether a fix is surfaced as a comment or a draft PR — it never controls whether human approval is required. That gate is not configurable.
@@ -138,10 +138,14 @@ iris/
       approval/                 Human review queue
       github/                   Octokit wrapper (App auth, logs, comments, PRs)
       database/                 Prisma service (shared Postgres + pgvector)
+      pipeline/                 GET /pipeline/current: what Iris is doing right now
       observability/            Prometheus metrics, structured logging
       common/                   Cross-cutting utilities (secrets redaction, etc.)
   frontend/
-    (Next.js dashboard and approval UI)
+    app/                        Pages: home, approvals, repos, dashboard (Health), sign-in
+    components/                 IrisProvider (session, polling, decisions with undo) and UI
+      world/                    The scene. It lives in the layout, so pages share it
+    lib/world/engine.ts         Animation, outside React; follows GET /pipeline/current
 ```
 
 ## Getting started

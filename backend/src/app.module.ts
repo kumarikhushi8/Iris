@@ -12,6 +12,7 @@ import { ObservabilityModule } from "./observability/observability.module";
 import { ReposModule } from "./repos/repos.module";
 import { UsersModule } from "./users/users.module";
 import { DashboardModule } from "./dashboard/dashboard.module";
+import { PipelineModule } from "./pipeline/pipeline.module";
 
 // Phase 0 + Phase 1 modules wired. retrieval/, sandbox/, notification/
 // exist as directories but are not yet imported -- see
@@ -38,6 +39,7 @@ import { DashboardModule } from "./dashboard/dashboard.module";
     EvaluationModule,
     ObservabilityModule,
     DashboardModule,
+    PipelineModule,
   ],
 })
 export class AppModule {}
