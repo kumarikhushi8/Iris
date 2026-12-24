@@ -64,7 +64,7 @@ One row per CI run (a `workflow_run` completion, successful or failed).
 | `id` | `uuid` | PK | |
 | `repo_id` | `uuid` | FK → `repos.id`, NOT NULL | |
 | `commit_sha` | `text` | NOT NULL | |
-| `branch` | `text` | NOT NULL | Used for the per-branch concurrency lock, see `queue/repo-branch-lock.service.ts` |
+| `branch` | `text` | NOT NULL | Branch the CI run was for |
 | `status` | `text` | NOT NULL | `queued` \| `diagnosing` \| `passed` \| `failed` |
 | `duration_ms` | `integer` | NULL | CI run duration, for MTTR/dashboard calculations |
 | `started_at` | `timestamptz` | NOT NULL, default `now()` | |

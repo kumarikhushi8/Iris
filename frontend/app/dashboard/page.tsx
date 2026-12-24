@@ -8,24 +8,39 @@ import { api, type DashboardStats } from "@/lib/api";
 const MOST_SHOWN = 60;
 
 export default function HealthPage() {
-  const { engine, auth, userId, offline } = useIris();
+  const { engine, auth, signedIn, offline, notify } = useIris();
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [error, setError] = useState("");
+  const [measuring, setMeasuring] = useState(false);
+  const [round, setRound] = useState(0);
 
   useEffect(() => {
-    if (!userId) return;
+    if (!signedIn) return;
     let current = true;
-    api<DashboardStats>("/dashboard/stats", { userId })
+    api<DashboardStats>("/dashboard/stats")
       .then((s) => { if (current) { setStats(s); setError(""); } })
       .catch((e: Error) => { if (current) setError(e.message); });
     return () => { current = false; };
-  }, [userId, offline]);
+  }, [signedIn, offline, round]);
 
   const score = stats?.evaluationTrend.at(-1)?.accuracyScore ?? 0;
   // Older servers don't send evaluatedCount; a flat zero there means "never measured".
   const measured = !!stats && (stats.evaluatedCount ?? (score > 0 ? 1 : 0)) > 0;
   const accuracy = measured ? Math.round(score * 100) : 0;
   useEffect(() => engine.setAccuracy(accuracy), [engine, accuracy]);
+
+  async function measure() {
+    setMeasuring(true);
+    try {
+      const { total } = await api<{ total: number }>("/evaluation/run", { method: "POST" });
+      if (total === 0) notify({ text: "Nothing could be checked. The AI may be busy, so try again in a minute.", error: true });
+      setRound((n) => n + 1);
+    } catch (e) {
+      notify({ text: `The check didn’t finish. ${(e as Error).message}`, error: true });
+    } finally {
+      setMeasuring(false);
+    }
+  }
 
   if (auth === "signedOut") {
     return <SignInPrompt title="Sign in to see build health">See how your builds are doing, and how often Iris gets the cause right.</SignInPrompt>;
@@ -44,7 +59,7 @@ export default function HealthPage() {
             <section className="panel panel-gold">
               <h2>Fixes that reached you</h2>
               <p className="big">{stats.diagnoses.validated} of {stats.diagnoses.total}</p>
-              <p className="note">failed builds Iris looked into. The rest had no safe fix to show.</p>
+              <p className="note">failed builds had a fix that passed your tests.</p>
             </section>
             <section className="panel">
               <h2>Correct diagnoses</h2>
@@ -52,8 +67,13 @@ export default function HealthPage() {
               <p className="note">
                 {measured
                   ? "Right cause found, checked against past failures with known answers."
-                  : "Label some past failures with their real cause to measure this."}
+                  : stats.labelledCount
+                    ? `${stats.labelledCount} past ${stats.labelledCount > 1 ? "failures have" : "failure has"} a cause you confirmed. Check whether Iris still gets ${stats.labelledCount > 1 ? "them" : "it"} right.`
+                    : "Approve a fix and its cause becomes a known answer to check Iris against."}
               </p>
+              {!!stats.labelledCount && (
+                <button className="btn btn-soft" onClick={measure} disabled={measuring}>{measuring ? "Checking, this can take a few minutes…" : measured ? "Check again" : "Check now"}</button>
+              )}
             </section>
           </div>
         </div>
@@ -63,8 +83,8 @@ export default function HealthPage() {
 }
 
 function Builds({ success, failed, total }: DashboardStats["builds"]) {
-  // The webhook only records failures today, so with no passes on record a
-  // pass rate would read 0% for a perfectly healthy repo.
+  // Passing builds were not recorded at first. With none on record, a pass rate
+  // would read 0% for a perfectly healthy repo.
   const rate = success > 0 ? Math.round((success / total) * 100) : null;
   const faces = Array.from({ length: Math.min(total, MOST_SHOWN) }, (_, i) => i < Math.round((success / total) * Math.min(total, MOST_SHOWN)));
   return (

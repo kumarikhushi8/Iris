@@ -36,7 +36,6 @@ iris/
 │       ├── queue/                   # FR-5, FR-7
 │       │   ├── queue.module.ts          # BullMQ queue registration
 │       │   ├── build-failure.job.ts     # job payload type
-│       │   └── repo-branch-lock.service.ts   # distributed per-repo/branch locking
 │       │
 │       ├── worker/                  # separate process from the API
 │       │   ├── main.ts                  # worker process entrypoint

@@ -172,7 +172,7 @@ docker compose up -d
 # 3. Configure environment
 cd backend
 cp .env.example .env
-# fill in GITHUB_APP_ID, GITHUB_WEBHOOK_SECRET, GROQ_API_KEY
+# fill in GITHUB_APP_ID, GITHUB_WEBHOOK_SECRET, GROQ_API_KEY, IRIS_API_SECRET
 # place the downloaded .pem at backend/secrets/github-app-private-key.pem
 
 # 4. Install dependencies and set up the database
@@ -194,7 +194,11 @@ Install the GitHub App on a small test repository, push a commit that fails CI, 
 | `DATABASE_URL`, `DIRECT_URL` | Postgres connection strings (`DIRECT_URL` used for migrations) |
 | `REDIS_HOST`, `REDIS_PORT` | Queue connection |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET` | GitHub App auth |
+| `IRIS_API_SECRET` | Proves to the API who is signed in. **The same value, at least 32 characters, in the backend and the frontend** (`openssl rand -hex 32`). Without it nobody can sign in |
+| `FRONTEND_URL` | Website address, for the review link in PR comments (optional) |
 | `AI_PROVIDER`, `GROQ_API_KEY`, `GROQ_MODEL` | AI inference provider selection |
+| `GROQ_MAX_PROMPT_CHARS` | Request size limit. The default fits Groq's free plan; raise it on a paid one |
+| `GEMINI_API_KEY`, `SEMANTIC_RETRIEVAL_ENABLED` | Semantic code search (optional) |
 | `SANDBOX_MAX_RUNTIME_MS`, `SANDBOX_MEMORY_LIMIT_MB`, `SANDBOX_CPU_LIMIT` | Sandbox resource safety bounds |
 | `PORT` | API server port |
 

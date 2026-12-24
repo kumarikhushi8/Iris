@@ -12,6 +12,8 @@ export function FixCard({ approval }: { approval: Approval }) {
   const [dragging, setDragging] = useState(false);
   const [leaving, setLeaving] = useState<Decision | null>(null);
   const [showLog, setShowLog] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [note, setNote] = useState("");
   const from = useRef(0);
 
   const { diagnosis } = approval;
@@ -29,10 +31,10 @@ export function FixCard({ approval }: { approval: Approval }) {
       engine.say(opensPr ? "Yes! Sending it to the gate." : "Good to know I got it.");
     } else {
       engine.feel("worried", 1500);
-      engine.say(decision === "reject" ? "Fair. Not this one." : "I’ll note that.");
+      engine.say(decision === "reject" ? "Fair. Not this one." : "On it. Let me try again.");
     }
     // Matches the .fix-card transition in globals.css.
-    setTimeout(() => decide(approval, decision), 280);
+    setTimeout(() => decide(approval, decision, decision === "request-changes" ? note.trim() || undefined : undefined), 280);
   }
 
   function release() {
@@ -52,7 +54,7 @@ export function FixCard({ approval }: { approval: Approval }) {
       data-dragging={dragging || undefined}
       style={shift ? { transform: `translate(${shift}px, ${Math.abs(shift) * 0.05}px) rotate(${shift * 0.03}deg)` } : undefined}
       onPointerDown={(e) => {
-        if (leaving || e.button !== 0 || (e.target as Element).closest("button, a, pre, .diff")) return;
+        if (leaving || e.button !== 0 || (e.target as Element).closest("button, a, pre, .diff, form")) return;
         from.current = e.clientX;
         setDragging(true);
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -90,9 +92,18 @@ export function FixCard({ approval }: { approval: Approval }) {
 
       <div className="actions">
         <button className="btn btn-main grow" onClick={() => finish("approve")}>{opensPr ? "Approve and open draft PR" : "Mark as correct"}</button>
-        <button className="btn btn-soft" onClick={() => finish("request-changes")}>Request changes</button>
+        <button className="btn btn-soft" onClick={() => setAsking(!asking)} aria-expanded={asking}>Request changes</button>
         <button className="btn btn-quiet" onClick={() => finish("reject")}>Reject</button>
       </div>
+      {asking && (
+        <form className="ask" onSubmit={(e) => { e.preventDefault(); finish("request-changes"); }}>
+          <label>
+            What should be different?
+            <textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} rows={3} autoFocus placeholder="Fix the calculation, don’t change the test" />
+          </label>
+          <button className="btn btn-main">Ask for a new fix</button>
+        </form>
+      )}
       <p className="note">
         {opensPr
           ? `Opens a draft PR into ${build.branch}. Iris can’t merge it, only you can.`
