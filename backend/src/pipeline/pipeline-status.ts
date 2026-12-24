@@ -6,6 +6,8 @@ export type PipelineStage =
   | "infra" // not a code problem, so no fix is attempted
   | "no_fix" // diagnosed, but no safe fix could be proposed
   | "inconclusive" // every attempt failed its test
+  | "untested" // a fix was found, but the sandbox could not run
+  | "error" // Iris itself failed, e.g. the AI provider was down
   | "decided";
 
 export interface PipelineBuild {
@@ -13,7 +15,8 @@ export interface PipelineBuild {
   diagnosis: {
     status: string;
     fixType: string | null;
-    approval: { decision: string } | null;
+    /** Newest first. */
+    approvals: { decision: string }[];
   } | null;
 }
 
@@ -21,13 +24,15 @@ export interface PipelineBuild {
 export function toPipelineStage(build: PipelineBuild): PipelineStage {
   const d = build.diagnosis;
   if (!d) return build.status === "diagnosing" ? "diagnosing" : "idle";
-  if (d.approval && d.approval.decision !== "pending") return "decided";
   if (d.status === "validating") return "testing";
-  if (d.fixType === "infra" && d.status !== "diagnosing") return "infra";
-  if (d.status === "inconclusive") return "inconclusive";
-  // The worker also uses awaiting_approval when nothing was proposed; only a
-  // real Approval row means there is something to review.
-  if (d.status === "awaiting_approval") return d.approval ? "waiting" : "no_fix";
   if (d.status === "diagnosing") return build.status === "diagnosing" ? "diagnosing" : "idle";
+  if (d.fixType === "infra") return "infra";
+  if (d.status === "inconclusive" || d.status === "no_fix" || d.status === "untested" || d.status === "error") return d.status;
+  if (d.status === "awaiting_approval") {
+    // Older rows also say awaiting_approval when nothing was proposed; only a
+    // real Approval row means there is something to review.
+    const decision = d.approvals[0]?.decision;
+    return !decision ? "no_fix" : decision === "pending" ? "waiting" : "decided";
+  }
   return "decided";
 }

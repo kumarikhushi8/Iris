@@ -1,41 +1,66 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
+import type { AiProvider } from "../ai/ai-provider.interface";
+import { AI_PROVIDER } from "../ai/ai.module";
+import { ownRepo } from "../common/own-repo";
+import { DiagnosisContextService } from "../retrieval/diagnosis-context.service";
 import { PrismaService } from "../database/prisma.service";
 
+// One request does this work, so keep it to what fits in one.
+const MOST_ENTRIES = 20;
+
 // Satisfies: FR-21, FR-22
-// Compares the most recent diagnosis for each evaluation_set entry against
-// its human-verified expected root cause, and records a match/no-match.
-// This is a deliberately simple keyword-overlap check for now -- not
+// Replays past failures with a known cause through the CURRENT prompt, model
+// and retrieval, and scores the answers. Scoring the diagnosis saved back then
+// would give the same number forever, whatever changed since.
+//
+// The comparison is a deliberately simple keyword-overlap check for now -- not
 // semantic similarity via embeddings, which is a documented future
 // upgrade (see implementation-plan.md Phase 5 notes). The goal here is a
-// tracked, non-zero accuracy signal over time, not a perfect grader.
+// tracked accuracy signal over time, not a perfect grader.
 @Injectable()
 export class EvaluationRunnerService {
   private readonly logger = new Logger(EvaluationRunnerService.name);
 
-  async runAll(): Promise<{ total: number; matched: number; accuracy: number }> {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly context: DiagnosisContextService,
+    @Inject(AI_PROVIDER) private readonly ai: AiProvider,
+  ) {}
+
+  async run(userId: string): Promise<{ total: number; matched: number; accuracy: number; skipped: number }> {
     const entries = await this.prisma.evaluationSet.findMany({
-      include: { build: { include: { diagnosis: true } } },
+      where: { build: { repo: ownRepo(userId) } },
+      include: { build: { include: { repo: true, diagnosis: true } } },
+      orderBy: { build: { startedAt: "desc" } },
+      take: MOST_ENTRIES,
     });
 
+    let total = 0;
     let matched = 0;
-    for (const entry of entries) {
-      const diagnosis = entry.build.diagnosis;
-      const isMatch = diagnosis?.rootCause
-        ? this.isSemanticOverlap(diagnosis.rootCause, entry.expectedRootCause)
-        : false;
-
-      await this.prisma.evaluationSet.update({
-        where: { id: entry.id },
-        data: { match: isMatch },
-      });
-
-      if (isMatch) matched++;
-      this.logger.log(`Evaluation entry ${entry.id}: ${isMatch ? "MATCH" : "no match"}`);
+    for (const { id, expectedRootCause, build } of entries) {
+      const logExcerpt = build.diagnosis?.logExcerpt;
+      if (!logExcerpt) continue; // diagnosed before logs were kept
+      try {
+        const [owner, repo] = build.repo.name.split("/");
+        const relevantCode = await this.context.findCode(
+          { installationId: build.repo.installationId, owner, repo, repoDbId: build.repo.id, commitSha: build.commitSha },
+          logExcerpt,
+        );
+        const { rootCause } = await this.ai.diagnose({ errorSignature: "unknown", logExcerpt, relevantCode });
+        const match = this.isSemanticOverlap(rootCause, expectedRootCause);
+        await this.prisma.evaluationSet.update({ where: { id }, data: { match } });
+        total++;
+        if (match) matched++;
+      } catch (err) {
+        // Not answering is not the same as answering wrong.
+        this.logger.warn(`Evaluation entry ${id} could not be checked: ${(err as Error).message}`);
+      }
     }
 
-    const accuracy = entries.length > 0 ? matched / entries.length : 0;
-    this.logger.log(`Evaluation run complete: ${matched}/${entries.length} (${(accuracy * 100).toFixed(1)}%)`);
-    return { total: entries.length, matched, accuracy };
+    if (total > 0) await this.prisma.evaluationRun.create({ data: { userId, total, matched } });
+    const accuracy = total > 0 ? matched / total : 0;
+    this.logger.log(`Evaluation run complete: ${matched}/${total} (${(accuracy * 100).toFixed(1)}%)`);
+    return { total, matched, accuracy, skipped: entries.length - total };
   }
 
   /**
@@ -66,6 +91,4 @@ export class EvaluationRunnerService {
 
     return overlap / expectedWords.size >= 0.4; // at least 40% of key expected words present
   }
-
-  constructor(private readonly prisma: PrismaService) {}
 }
