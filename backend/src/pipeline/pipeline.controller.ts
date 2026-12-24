@@ -1,6 +1,7 @@
-import { Controller, Get, Headers } from "@nestjs/common";
+import { Controller, Get } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { requireUserId } from "../common/require-user-id";
+import { CurrentUser, IrisUser } from "../auth/current-user.decorator";
+import { ownRepo } from "../common/own-repo";
 import { PrismaService } from "../database/prisma.service";
 import { toPipelineStage } from "./pipeline-status";
 
@@ -21,23 +22,31 @@ export class PipelineController {
   }
 
   @Get("current")
-  async current(@Headers("x-user-id") userId: string) {
-    requireUserId(userId);
+  async current(@CurrentUser() user: IrisUser) {
+    const include = { repo: true, diagnosis: { include: { approvals: { orderBy: { createdAt: "desc" as const }, take: 1 } } } };
+    const mine = { repo: ownRepo(user.id) };
+    const fresh = new Date(Date.now() - STALE_AFTER_MS);
 
-    // Pushes also create "queued" build rows that never enter the pipeline, so
-    // look only at builds the worker has actually picked up.
-    const build = await this.prisma.build.findFirst({
-      where: { repo: { userId }, OR: [{ status: "diagnosing" }, { diagnosis: { isNot: null } }] },
+    // Whatever is running now comes first: a reviewer can send an older build back.
+    const running = await this.prisma.build.findFirst({
+      where: {
+        ...mine,
+        status: "diagnosing",
+        OR: [{ diagnosis: { updatedAt: { gt: fresh } } }, { diagnosis: null, startedAt: { gt: fresh } }],
+      },
       orderBy: { startedAt: "desc" },
-      include: { repo: true, diagnosis: { include: { approval: true } } },
+      include,
     });
+    // Pushes also create "queued" build rows that never enter the pipeline, so
+    // look only at builds the worker has actually finished with.
+    const build = running ?? (await this.prisma.build.findFirst({
+      where: { ...mine, status: { not: "diagnosing" }, diagnosis: { isNot: null } },
+      orderBy: { startedAt: "desc" },
+      include,
+    }));
     if (!build) return { stage: "idle" as const };
 
     const stage = toPipelineStage(build);
-    const running = stage === "diagnosing" || stage === "testing";
-    if (running && Date.now() - build.startedAt.getTime() > STALE_AFTER_MS) {
-      return { stage: "idle" as const };
-    }
 
     return {
       stage,

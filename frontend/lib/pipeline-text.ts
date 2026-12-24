@@ -37,6 +37,10 @@ export function describe(p: Pipeline): { text: string; tone: Tone; step: number 
         tone: "stuck",
         step: 3,
       };
+    case "untested":
+      return { text: "Fix found, but the sandbox isn’t running, so it couldn’t be tested. Iris won’t suggest it.", tone: "stuck", step: 3 };
+    case "error":
+      return { text: p.rootCause ? firstSentence(p.rootCause) : "Iris hit a problem and couldn’t finish this one.", tone: "stuck", step: 2 };
     default:
       return { text: "Watching for the next failed build.", tone: "idle", step: 0 };
   }

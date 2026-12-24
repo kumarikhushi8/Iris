@@ -1,3 +1,4 @@
+import { Public } from "../auth/current-user.decorator";
 import { GithubService } from "../github/github.service";
 import { Controller, Post, Req, Res, Headers, HttpStatus } from "@nestjs/common";
 import type { Request, Response } from "express";
@@ -6,8 +7,7 @@ import { InjectQueue } from "@nestjs/bullmq";
 import { Queue } from "bullmq";
 import * as crypto from "crypto";
 import { BUILD_FAILURE_QUEUE } from "../queue/queue.module";
-import { BuildFailureJobPayload } from "../queue/build-failure.job";
-import { repoBranchLockKey } from "../queue/repo-branch-lock.service";
+import { BuildFailureJobPayload, DIAGNOSIS_JOB_OPTIONS } from "../queue/build-failure.job";
 import { PrismaService } from "../database/prisma.service";
 import { Logger } from "@nestjs/common";
 import { MetricsService } from "../observability/metrics.service";
@@ -21,6 +21,8 @@ import { EmbeddingService } from "../retrieval/embedding.service";
 // diagnosis -- is allowed to happen on this code path (see Phase 2/3 in
 // implementation-plan.md, which extend worker/build-failure.processor.ts,
 // never this controller).
+// GitHub proves itself with a signature on every delivery (see isValidSignature).
+@Public()
 @Controller("webhooks/github")
 export class WebhookController {
   private readonly logger = new Logger(WebhookController.name);
@@ -47,7 +49,7 @@ export class WebhookController {
     // Always acknowledge quickly; do the real work asynchronously.
     res.status(HttpStatus.ACCEPTED).send("accepted");
 
-try {
+    try {
       if (event === "workflow_run") {
         await this.handleWorkflowRun(req.body);
       } else if (event === "push") {
@@ -62,46 +64,63 @@ try {
     }
   }
 
-  // ── workflow_run: the trigger for actual diagnosis ─────────────────────────
-  // Satisfies: FR-3 (workflow_run ingestion), FR-7 (locking)
+  // ── workflow_run: build results, and the trigger for diagnosis ─────────────
+  // Satisfies: FR-3 (workflow_run ingestion)
   private async handleWorkflowRun(payload: any): Promise<void> {
-    if (payload.action !== "completed" || payload.workflow_run?.conclusion !== "failure") {
-      return; // only diagnose actual failures
+    const run = payload.workflow_run;
+    const passed = run?.conclusion === "success";
+    if (payload.action !== "completed" || (!passed && run?.conclusion !== "failure")) {
+      return; // cancelled and skipped runs say nothing about the code
     }
 
     // Never diagnose Iris's own fix branches — this would spiral:
     //   fix branch → CI run → diagnosis → another fix branch → ...
     // Fix branches are named "iris-fix-<prefix>" (see approval.service.ts).
-    if (payload.workflow_run.head_branch?.startsWith("iris-fix-")) {
-      this.logger.log(`Skipping diagnosis for Iris's own fix branch: ${payload.workflow_run.head_branch}`);
+    if (run.head_branch?.startsWith("iris-fix-")) {
+      this.logger.log(`Skipping diagnosis for Iris's own fix branch: ${run.head_branch}`);
       return;
     }
 
     const repo = await this.prisma.repo.findFirst({
-      where: { githubRepoId: String(payload.repository.id) },
+      where: { githubRepoId: String(payload.repository.id), disconnectedAt: null },
     });
     if (!repo) {
       this.logger.warn(`No connected repo found for githubRepoId=${payload.repository.id}`);
       return;
     }
 
-    const build = await this.prisma.build.create({
-      data: {
-        repoId: repo.id,
-        commitSha: payload.workflow_run.head_sha,
-        branch: payload.workflow_run.head_branch,
-        status: "failed",
-      },
-    });
+    const startedAt = new Date(run.run_started_at ?? run.created_at ?? Date.now());
+    const finishedAt = new Date(run.updated_at ?? Date.now());
+    const record = {
+      repoId: repo.id,
+      commitSha: run.head_sha,
+      branch: run.head_branch,
+      githubRunId: String(run.id),
+      startedAt,
+      finishedAt,
+      durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
+    };
+    // GitHub can deliver the same event twice; a re-run has its own start time.
+    const seen = await this.prisma.build.findFirst({ where: { repoId: repo.id, githubRunId: record.githubRunId, startedAt } });
+    if (passed) {
+      if (!seen) await this.prisma.build.create({ data: { ...record, status: "passed" } });
+      this.metrics.webhooksReceived.inc({ outcome: "passed" });
+      return;
+    }
 
-    const pullRequestNumber = await this.github.findOpenPullRequestForBranch(
-      String(payload.installation.id),
-      payload.repository.owner.login,
-      payload.repository.name,
-      payload.workflow_run.head_branch,
-    );
+    const pullRequestNumber = await this.github
+      .findOpenPullRequestForBranch(
+        String(payload.installation.id), payload.repository.owner.login, payload.repository.name, run.head_branch,
+      )
+      .catch((err: Error) => {
+        // Only decides where to comment. Not worth losing the diagnosis over.
+        this.logger.warn(`PR lookup failed for ${run.head_branch}: ${err.message}`);
+        return null;
+      });
+    const build = seen ?? (await this.prisma.build.create({ data: { ...record, pullRequestNumber, status: "queued" } }));
 
     const job: BuildFailureJobPayload = {
+      buildId: build.id,
       installationId: String(payload.installation.id),
       owner: payload.repository.owner.login,
       repo: payload.repository.name,
@@ -112,15 +131,13 @@ try {
       pullRequestNumber,
     };
 
-    // jobId = repo-branch lock key: only one active diagnosis per branch (FR-7).
+    // One job per run and attempt: a delivery GitHub sends twice is ignored, but
+    // two workflows that fail on the same commit are both diagnosed.
     await this.queue.add("diagnose", job, {
-      jobId: `${repoBranchLockKey(repo.id, job.branch)}__${job.commitSha}`,
-      removeOnComplete: true,
-      removeOnFail: true,
-      attempts: 1,
+      ...DIAGNOSIS_JOB_OPTIONS,
+      jobId: `run-${run.id}-${run.run_attempt ?? 1}`,
     });
 
-    await this.prisma.build.update({ where: { id: build.id }, data: { status: "queued" } });
     this.logger.log(`Enqueued diagnosis job for ${job.owner}/${job.repo}#${job.branch}`);
     this.metrics.webhooksReceived.inc({ outcome: "enqueued" });
   }
@@ -138,7 +155,7 @@ try {
     if (branch.startsWith("iris-fix-")) return;
 
     const repo = await this.prisma.repo.findFirst({
-      where: { githubRepoId: String(payload.repository.id) },
+      where: { githubRepoId: String(payload.repository.id), disconnectedAt: null },
     });
     if (!repo) return; // unconnected repo
 
@@ -194,7 +211,7 @@ try {
     if (!branch || branch.startsWith("iris-fix-")) return;
 
     const repo = await this.prisma.repo.findFirst({
-      where: { githubRepoId: String(payload.repository.id) },
+      where: { githubRepoId: String(payload.repository.id), disconnectedAt: null },
     });
     if (!repo) return;
 
@@ -220,6 +237,8 @@ try {
     const expected =
       "sha256=" + crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
 
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+    const a = Buffer.from(expected);
+    const b = Buffer.from(signature);
+    return a.length === b.length && crypto.timingSafeEqual(a, b); // throws on different lengths
   }
 }

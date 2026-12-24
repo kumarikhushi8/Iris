@@ -16,7 +16,7 @@ export function ConnectRepo({ installation, onClose, onConnected }: {
   onClose: () => void;
   onConnected: (repo: Repo) => void;
 }) {
-  const { userId, repos } = useIris();
+  const { repos } = useIris();
   const dialog = useRef<HTMLDialogElement>(null);
   const [installationId, setInstallationId] = useState(installation);
   const [typed, setTyped] = useState("");
@@ -29,13 +29,13 @@ export function ConnectRepo({ installation, onClose, onConnected }: {
   useEffect(() => { dialog.current?.showModal(); }, []);
 
   useEffect(() => {
-    if (!installationId || !userId) return;
+    if (!installationId) return;
     let current = true;
-    api<GithubRepo[]>(`/repos/installation/${encodeURIComponent(installationId)}/repositories`, { userId })
+    api<GithubRepo[]>(`/repos/installation/${encodeURIComponent(installationId)}/repositories`)
       .then((list) => { if (current) { setFound(list); setError(""); } })
       .catch((e: Error) => { if (current) { setError(`Couldn’t list your repos. ${e.message}`); setInstallationId(""); } });
     return () => { current = false; };
-  }, [installationId, userId]);
+  }, [installationId]);
 
   const connected = new Set(repos.map((r) => r.githubRepoId));
   const options = found?.filter((r) => !connected.has(String(r.id))) ?? [];
@@ -48,8 +48,8 @@ export function ConnectRepo({ installation, onClose, onConnected }: {
     setSaving(true);
     try {
       onConnected(await api<Repo>("/repos", {
-        userId, method: "POST",
-        body: { githubRepoId: String(selected.id), name: selected.full_name, installationId, autonomyLevel: level },
+        method: "POST",
+        body: { githubRepoId: String(selected.id), installationId, autonomyLevel: level },
       }));
       dialog.current?.close();
     } catch (err) {
@@ -74,7 +74,7 @@ export function ConnectRepo({ installation, onClose, onConnected }: {
         ) : !found ? (
           <p role="status">Looking for your repos…</p>
         ) : options.length === 0 ? (
-          <p role="status">Every repo this installation can see is already connected.</p>
+          <p role="status">Nothing left to connect. Iris only lists repos you can write to that aren’t connected yet.</p>
         ) : (
           <>
             <label>

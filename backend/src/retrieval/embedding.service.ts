@@ -1,5 +1,6 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import { redactSecretsInCode } from "../common/redact-secrets";
 import { PrismaService } from "../database/prisma.service";
 
 // Satisfies: FR-9 (semantic retrieval complement to structural path matching)
@@ -11,7 +12,9 @@ import { PrismaService } from "../database/prisma.service";
 // to return the most semantically similar chunks — even if the log doesn't
 // reference the file by path.
 //
-// Embedding model: text-embedding-004 (768 dimensions, matches Prisma schema)
+// Embedding model: gemini-embedding-2, asked for 768 dimensions to match the
+// Prisma schema. Vectors from different models cannot be compared, so changing
+// the model means re-indexing (delete the rows; pushes fill them again).
 // Why not OpenAI text-embedding-ada-002? Gemini's API key is already
 // present in .env (GEMINI_API_KEY), so no additional credential needed.
 //
@@ -22,7 +25,8 @@ import { PrismaService } from "../database/prisma.service";
 //   code region, not an entire large file.
 
 const EMBEDDING_API_URL =
-  "https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent";
+  "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent";
+const EMBEDDING_DIMENSIONS = 768;
 const MAX_CHUNK_CHARS = 1500;
 const MIN_CHUNK_CHARS = 40;
 const EMBED_BATCH_SIZE = 5; // sequential to stay within free-tier rate limits
@@ -57,7 +61,7 @@ export class EmbeddingService {
       return;
     }
 
-    const chunks = this.chunk(content);
+    const chunks = this.chunk(redactSecretsInCode(content));
     if (chunks.length === 0) return;
 
     // Delete stale embeddings for this file
@@ -70,7 +74,7 @@ export class EmbeddingService {
       const batch = chunks.slice(i, i + EMBED_BATCH_SIZE);
       for (const chunk of batch) {
         try {
-          const vector = await this.embed(chunk);
+          const vector = await this.embed(`title: ${filePath} | text: ${chunk}`);
           await this.prisma.$executeRaw`
             INSERT INTO code_embeddings (id, repo_id, file_path, chunk_text, embedding, updated_at)
             VALUES (gen_random_uuid(), ${repoId}, ${filePath}, ${chunk}, ${`[${vector.join(",")}]`}::vector, now())
@@ -108,7 +112,7 @@ export class EmbeddingService {
 
     let queryVector: number[];
     try {
-      queryVector = await this.embed(logExcerpt.slice(0, MAX_CHUNK_CHARS));
+      queryVector = await this.embed(`task: code retrieval | query: ${logExcerpt.slice(-MAX_CHUNK_CHARS)}`);
     } catch (err) {
       this.logger.warn(`Query embedding failed: ${(err as Error).message}`);
       return [];
@@ -166,13 +170,12 @@ export class EmbeddingService {
   }
 
   private async embed(text: string): Promise<number[]> {
-    const response = await fetch(`${EMBEDDING_API_URL}?key=${this.apiKey}`, {
+    const response = await fetch(EMBEDDING_API_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": this.apiKey },
       body: JSON.stringify({
-        model: "models/text-embedding-004",
         content: { parts: [{ text }] },
-        taskType: "RETRIEVAL_DOCUMENT",
+        output_dimensionality: EMBEDDING_DIMENSIONS,
       }),
       signal: AbortSignal.timeout(15_000),
     });
@@ -184,8 +187,8 @@ export class EmbeddingService {
 
     const data = await response.json();
     const values: number[] | undefined = data?.embedding?.values;
-    if (!Array.isArray(values) || values.length === 0) {
-      throw new Error("Gemini embedding API returned empty values array");
+    if (!Array.isArray(values) || values.length !== EMBEDDING_DIMENSIONS) {
+      throw new Error(`Gemini embedding API returned ${values?.length ?? 0} values, expected ${EMBEDDING_DIMENSIONS}`);
     }
     return values;
   }

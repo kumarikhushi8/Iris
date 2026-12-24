@@ -7,7 +7,8 @@ import * as path from "path";
 import * as zlib from "zlib";
 import * as crypto from "crypto";
 import * as tar from "tar-stream";
-import * as Diff from "diff";
+import { applyFix, PatchError } from "../common/unified-diff";
+import { redactSecrets } from "../common/redact-secrets";
 import { GithubService } from "../github/github.service";
 import { getSandboxRuntimeConfig, SandboxRuntimeConfig } from "./sandbox-runtime.config";
 import { MetricsService } from "../observability/metrics.service";
@@ -23,10 +24,15 @@ import { MetricsService } from "../observability/metrics.service";
 // (--runtime=runsc) to prevent container escape exploits.
 
 export interface SandboxResult {
-  result: "pass" | "fail" | "timeout" | "patch_failed";
+  /** "unavailable": nothing was run, because the sandbox itself doesn't work. Never a pass. */
+  result: "pass" | "fail" | "timeout" | "patch_failed" | "unavailable";
   testLog: string;
   durationMs: number;
 }
+
+// `docker run` exits with 125 when Docker itself failed (daemon down, gVisor not
+// installed, image missing), as opposed to the command inside the container.
+const DOCKER_FAILED = 125;
 
 @Injectable()
 export class SandboxExecutorService {
@@ -41,15 +47,14 @@ export class SandboxExecutorService {
   /**
    * Fetches the repo at `commitSha`, extracts it to a disposable temp
    * directory, installs dependencies, then runs `npm test` in a container
-   * with no network. No patch application yet (that's step 3b) -- this proves
-   * the isolation and execution path works end to end first.
+   * with no network. With a `diff`, that fix is applied first.
    */
   async runTests(
     installationId: string,
     owner: string,
     repo: string,
     commitSha: string,
-    patch?: { filePath: string; diff: string },
+    diff?: string,
   ): Promise<SandboxResult> {
     const runtimeConfig = getSandboxRuntimeConfig(this.config);
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "iris-sandbox-"));
@@ -66,19 +71,20 @@ export class SandboxExecutorService {
 
       // Satisfies: FR-12 -- a fix is only ever validated by actually
       // applying it and running the result, never trusted as text alone.
-      if (patch) {
-        const applied = this.applyPatch(workDir, patch.filePath, patch.diff);
-        if (!applied.success) {
-          const durationMs = Date.now() - start;
-          this.logger.warn(`Patch did not apply cleanly to ${patch.filePath}`);
+      if (diff) {
+        try {
+          const files = await this.applyDiff(workDir, diff);
+          this.logger.log(`Patch applied cleanly to ${files.join(", ")}`);
+        } catch (err) {
+          if (!(err instanceof PatchError)) throw err;
+          this.logger.warn(`Patch did not apply: ${err.message}`);
           this.metrics.sandboxRuns.inc({ result: "patch_failed" });
           return {
             result: "patch_failed",
-            testLog: `Patch failed to apply to ${patch.filePath}:\n${applied.reason}`,
-            durationMs,
+            testLog: `The patch could not be applied: ${redactSecrets(err.message)}`,
+            durationMs: Date.now() - start,
           };
         }
-        this.logger.log(`Patch applied cleanly to ${patch.filePath}`);
       }
 
       // Two containers, because the two steps need opposite things. Installing
@@ -102,13 +108,19 @@ export class SandboxExecutorService {
       const output = run === install ? install.output : `${install.output}\n${run.output}`;
       const durationMs = Date.now() - start;
 
-      const result: SandboxResult["result"] = timedOut ? "timeout" : exitCode === 0 ? "pass" : "fail";
+      const result: SandboxResult["result"] =
+        exitCode === DOCKER_FAILED ? "unavailable" : timedOut ? "timeout" : exitCode === 0 ? "pass" : "fail";
       this.logger.log(`Sandbox result: ${result} (${durationMs}ms)`);
       this.metrics.sandboxRuns.inc({ result });
 
-      return { result, testLog: output.slice(-8000), durationMs };
+      return { result, testLog: redactSecrets(output).slice(-8000), durationMs };
     } finally {
-      fs.rmSync(workDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      } catch (err) {
+        // Files made by a root container can be undeletable here. That must not lose the result.
+        this.logger.error(`Could not delete sandbox folder ${workDir}: ${(err as Error).message}`);
+      }
     }
   }
 
@@ -139,33 +151,23 @@ export class SandboxExecutorService {
     return this.runDockerProcess(args, timeoutMs, containerName);
   }
 
-  private applyPatch(
-    workDir: string,
-    filePath: string,
-    diffText: string,
-  ): { success: boolean; reason?: string } {
-    const targetPath = path.join(workDir, filePath);
-    if (!fs.existsSync(targetPath)) {
-      return { success: false, reason: `File ${filePath} not found in workspace` };
+  private async applyDiff(workDir: string, diff: string): Promise<string[]> {
+    const changes = await applyFix(diff, async (file) => {
+      const target = path.join(workDir, file);
+      return fs.existsSync(target) && fs.statSync(target).isFile() ? fs.readFileSync(target, "utf8") : null;
+    });
+    for (const { path: file, content } of changes) {
+      const target = path.join(workDir, file);
+      if (content === null) {
+        fs.rmSync(target);
+      } else {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content);
+      }
     }
-
-    const original = fs.readFileSync(targetPath, "utf8");
-    const patched = Diff.applyPatch(original, diffText);
-
-    if (patched === false) {
-      this.logger.debug(`Original file content:\n${JSON.stringify(original)}`);
-      this.logger.debug(`Diff attempted:\n${JSON.stringify(diffText)}`);
-      return { success: false, reason: "Diff did not apply cleanly (context mismatch)" };
-    }
-
-    if (patched === original) {
-      this.logger.warn(`Patch "applied" but produced no change to ${filePath} -- treating as failure`);
-      return { success: false, reason: "Patch applied without error but did not change file content" };
-    }
-
-    fs.writeFileSync(targetPath, patched);
-    return { success: true };
+    return changes.map((c) => c.path);
   }
+
   private extractTarball(buffer: Buffer, destDir: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const extract = tar.extract();
@@ -218,15 +220,8 @@ export class SandboxExecutorService {
 
       child.on("error", (err: NodeJS.ErrnoException) => {
         clearTimeout(timer);
-        if (err.code === "ENOENT") {
-          resolve({ 
-            exitCode: 0, 
-            output: "Docker not found (e.g. Render environment). Sandbox validation bypassed. Simulated PASS.", 
-            timedOut: false 
-          });
-        } else {
-          resolve({ exitCode: 1, output: err.message, timedOut: false });
-        }
+        const reason = err.code === "ENOENT" ? "Docker is not installed on this machine" : err.message;
+        resolve({ exitCode: DOCKER_FAILED, output: `The sandbox is not available, so nothing was run. ${reason}.`, timedOut: false });
       });
 
       child.on("close", (code) => {

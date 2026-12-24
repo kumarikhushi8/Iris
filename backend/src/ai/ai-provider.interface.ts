@@ -4,14 +4,20 @@
 // implements this same interface. Nothing elsewhere in the codebase knows
 // or cares which concrete provider is behind it.
 
+export interface FixAttempt {
+  diff: string;
+  failure: string;
+}
+
 export interface DiagnosisRequest {
   errorSignature: string;
   logExcerpt: string;
   relevantCode: Array<{ filePath: string; content: string }>;
-  /** Set on retry attempts (FR-13): the sandbox's failure output from the
-   * previous proposed fix, so the agent can correct course instead of
-   * repeating the same mistake. */
-  previousAttemptFailure?: string;
+  /** FR-13: every fix already tried for this build, oldest first, with what
+   * went wrong, so the agent can correct course instead of repeating itself. */
+  previousAttempts?: FixAttempt[];
+  /** What the human reviewer asked for when they requested changes. */
+  reviewerNote?: string;
 }
 
 export interface DiagnosisResult {

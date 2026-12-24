@@ -1,5 +1,6 @@
-import { Controller, Get, Headers } from "@nestjs/common";
-import { requireUserId } from "../common/require-user-id";
+import { Controller, Get } from "@nestjs/common";
+import { CurrentUser, IrisUser } from "../auth/current-user.decorator";
+import { ownRepo } from "../common/own-repo";
 import { PrismaService } from "../database/prisma.service";
 
 @Controller("dashboard")
@@ -7,9 +8,8 @@ export class DashboardController {
   constructor(private readonly prisma: PrismaService) {}
 
   @Get("stats")
-  async getDashboardStats(@Headers("x-user-id") userId: string) {
-    requireUserId(userId);
-    const ownBuilds = { repo: { userId } };
+  async getDashboardStats(@CurrentUser() user: IrisUser) {
+    const ownBuilds = { repo: ownRepo(user.id) };
 
     // Basic operational metrics for the frontend dashboard (FR-20)
     
@@ -30,35 +30,28 @@ export class DashboardController {
     const validated = await this.prisma.diagnosis.count({
       where: {
         build: ownBuilds,
-        status: { in: ["awaiting_approval", "approved", "rejected"] },
+        approvals: { some: {} }, // only a fix that passed its test gets an approval
       },
     });
 
-    // 3. Evaluation accuracy (FR-21)
-    // We don't have historical runs in schema, just current evaluation_set match state.
-    const evalSet = await this.prisma.evaluationSet.findMany({ where: { build: ownBuilds } });
-    const totalEval = evalSet.length;
-    const matchedEval = evalSet.filter((e) => e.match).length;
-    const currentAccuracy = totalEval > 0 ? matchedEval / totalEval : 0;
+    // 3. Evaluation accuracy (FR-21), as measured each time it was run
+    const runs = await this.prisma.evaluationRun.findMany({ where: { userId: user.id }, orderBy: { ranAt: "desc" }, take: 30 });
+    const labelled = await this.prisma.evaluationSet.count({ where: { build: ownBuilds } });
 
     return {
       builds: {
-        success: statusMap["success"] || 0,
+        success: statusMap["passed"] || 0,
         failed: statusMap["failed"] || 0,
-        total: (statusMap["success"] || 0) + (statusMap["failed"] || 0),
+        total: (statusMap["passed"] || 0) + (statusMap["failed"] || 0),
       },
       diagnoses: {
         total: diagnoses,
         validated: validated,
       },
-      // How many labelled failures the accuracy is based on; 0 = not measured yet.
-      evaluatedCount: totalEval,
-      evaluationTrend: [
-        {
-          runAt: new Date().toISOString(),
-          accuracyScore: currentAccuracy,
-        }
-      ],
+      // Failures with a known cause, and how many of them the latest score is based on (0 = not measured yet).
+      labelledCount: labelled,
+      evaluatedCount: runs[0]?.total ?? 0,
+      evaluationTrend: runs.reverse().map((r) => ({ runAt: r.ranAt.toISOString(), accuracyScore: r.matched / r.total })),
     };
   }
 }

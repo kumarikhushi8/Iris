@@ -47,7 +47,7 @@ async function main() {
     "kumarikhushi8",
     "iris-test-repo",
     commitSha,
-    withFix ? { filePath: "test.js", diff: SAMPLE_FIX_DIFF } : undefined,
+    withFix ? SAMPLE_FIX_DIFF : undefined,
   );
 
   console.log("\n=== SANDBOX RESULT ===");

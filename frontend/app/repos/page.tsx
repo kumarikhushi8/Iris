@@ -53,7 +53,7 @@ function Repos() {
 }
 
 function RepoCard({ repo }: { repo: Repo }) {
-  const { engine, userId, setRepos, notify } = useIris();
+  const { engine, setRepos, notify } = useIris();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -61,7 +61,7 @@ function RepoCard({ repo }: { repo: Repo }) {
     if (level === repo.autonomyLevel || busy) return;
     setBusy(true);
     try {
-      await api(`/repos/${repo.id}/autonomy`, { userId, method: "PATCH", body: { autonomyLevel: level } });
+      await api(`/repos/${repo.id}/autonomy`, { method: "PATCH", body: { autonomyLevel: level } });
       setRepos((list) => list.map((r) => (r.id === repo.id ? { ...r, autonomyLevel: level } : r)));
       engine.say(level === "draft_pr_eligible" ? "I’ll draft PRs you approve." : "Just comments. Got it.");
     } catch (e) {
@@ -75,7 +75,7 @@ function RepoCard({ repo }: { repo: Repo }) {
     if (!confirming) { setConfirming(true); return; }
     setBusy(true);
     try {
-      await api(`/repos/${repo.id}`, { userId, method: "DELETE" });
+      await api(`/repos/${repo.id}`, { method: "DELETE" });
       setRepos((list) => list.filter((r) => r.id !== repo.id));
       engine.say("Bye, little mushroom.");
     } catch (e) {

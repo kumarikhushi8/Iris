@@ -11,7 +11,18 @@ const PATTERNS: Array<[RegExp, Replacer]> = [
   [/ghp_[A-Za-z0-9]{36}/g, "[REDACTED_GITHUB_TOKEN]"],
   [/github_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED_GITHUB_TOKEN]"],
   [/ghs_[A-Za-z0-9]{36}/g, "[REDACTED_GITHUB_TOKEN]"],       // GitHub App installation tokens
-  [/ghr_[A-Za-z0-9]{36}/g, "[REDACTED_GITHUB_TOKEN]"],       // GitHub refresh tokens
+  [/gh[oru]_[A-Za-z0-9]{36}/g, "[REDACTED_GITHUB_TOKEN]"],    // OAuth, refresh and user tokens
+
+  // -- Passwords inside connection URLs --------------------------------------
+  // Greedy up to the last "@" before whitespace or a quote: passwords may contain "@" and "/".
+  // The part before the password has no "/", so ordinary links are left alone.
+  [/([a-z][a-z0-9+.-]*:\/\/[^\s:/@'"`]*:)(?!\d+(?:[/?#]|$))[^\s'"`]+(@)/gi, "$1[REDACTED_PASSWORD]$2"],
+
+  // -- AI and Google API keys, JWTs ------------------------------------------
+  [/AIza[0-9A-Za-z_-]{35}/g, "[REDACTED_GOOGLE_KEY]"],
+  [/\bsk-[A-Za-z0-9_-]{20,}/g, "[REDACTED_API_KEY]"],
+  [/\bgsk_[A-Za-z0-9]{20,}/g, "[REDACTED_API_KEY]"],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+/g, "[REDACTED_JWT]"],
 
   // -- AWS ------------------------------------------------------------------
   [/AKIA[0-9A-Z]{16}/g, "[REDACTED_AWS_KEY_ID]"],
@@ -44,7 +55,10 @@ const PATTERNS: Array<[RegExp, Replacer]> = [
   [/(Authorization:\s*Bearer\s+)[A-Za-z0-9\-._~+/]{16,}/gi,
     (_m: string, prefix: string) => `${prefix}[REDACTED_BEARER_TOKEN]`,
   ],
+];
 
+// Only safe on logs: in source code these also match ordinary identifiers.
+const LOG_PATTERNS: Array<[RegExp, Replacer]> = [
   // -- Generic key=value / key: "value" assignments (env vars, config) ------
   // Matches: api_key="abc123", SECRET: 'abc123', TOKEN=abc123 etc.
   [
@@ -62,10 +76,26 @@ const PATTERNS: Array<[RegExp, Replacer]> = [
   ],
 ];
 
+// In source code a secret is a quoted value, so names and function calls stay as they are.
+const CODE_PATTERNS: Array<[RegExp, Replacer]> = [
+  [
+    /((?:api[_-]?key|secret|token|password|passwd|credentials?)["']?\s*[:=]\s*)(["'`])(?!\$\{)[^"'`\s]{8,}\2/gi,
+    (_match: string, prefix: string, quote: string) => `${prefix}${quote}[REDACTED]${quote}`,
+  ],
+];
+
+const apply = (input: string, patterns: Array<[RegExp, Replacer]>) =>
+  patterns.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement as any), input);
+
+/** For logs: also hides anything that merely looks like a secret. */
 export function redactSecrets(input: string): string {
-  let result = input;
-  for (const [pattern, replacement] of PATTERNS) {
-    result = result.replace(pattern, replacement as any);
-  }
-  return result;
+  return apply(input, [...PATTERNS, ...LOG_PATTERNS]);
+}
+
+/**
+ * For source files. Narrower than redactSecrets, because the AI's diff has to
+ * match the real file: hiding ordinary code would make every fix fail to apply.
+ */
+export function redactSecretsInCode(input: string): string {
+  return apply(input, [...PATTERNS, ...CODE_PATTERNS]);
 }

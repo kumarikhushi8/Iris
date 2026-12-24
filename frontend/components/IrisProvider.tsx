@@ -6,7 +6,6 @@ import {
 } from "react";
 import { usePreference, useReducedMotion } from "@/hooks/usePreference";
 import { api, type Approval, type Decision, type Pipeline, type Repo } from "@/lib/api";
-import { resolveIrisUserId } from "@/lib/iris-user";
 import { describe } from "@/lib/pipeline-text";
 import { WorldEngine, type Place } from "@/lib/world/engine";
 
@@ -22,7 +21,6 @@ interface IrisContext {
   auth: "loading" | "signedIn" | "signedOut";
   signedIn: boolean;
   name: string;
-  userId: string | null;
   /** null while loading for the first time. */
   approvals: Approval[] | null;
   waiting: number;
@@ -42,7 +40,7 @@ interface IrisContext {
   setCalm: (on: boolean) => void;
   reload: () => void;
   setRepos: (update: (repos: Repo[]) => Repo[]) => void;
-  decide: (approval: Approval, decision: Decision) => void;
+  decide: (approval: Approval, decision: Decision, note?: string) => void;
   undo: () => void;
   notify: (toast: Omit<Toast, "id">) => void;
 }
@@ -62,11 +60,8 @@ export function IrisProvider({ children }: { children: ReactNode }) {
   const { data: session, status } = useSession();
   const pathname = usePathname();
   const signedIn = status === "authenticated";
-  const githubId = session?.githubId;
   const name = session?.user?.name ?? session?.login ?? "";
-  const email = session?.user?.email;
 
-  const [userId, setUserId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<Approval[] | null>(null);
   const [repos, setRepos] = useState<Repo[]>([]);
   const [reposLoaded, setReposLoaded] = useState(false);
@@ -89,31 +84,21 @@ export function IrisProvider({ children }: { children: ReactNode }) {
   useEffect(() => engine.setCalm(calm), [engine, calm]);
   useEffect(() => engine.setPipeline(pipeline), [engine, pipeline]);
 
-  // ── who is asking ──────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!signedIn || !githubId) return;
-    let current = true;
-    resolveIrisUserId({ githubId, name, email })
-      .then((id) => { if (current) { setUserId(id); setOffline(false); } })
-      .catch(() => { if (current) setOffline(true); });
-    return () => { current = false; };
-  }, [signedIn, githubId, name, email, attempt]);
-
   // ── live data ──────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!userId || !signedIn) return;
+    if (!signedIn) return;
     let current = true;
-    const loadApprovals = () => api<Approval[]>("/approvals", { userId })
+    const loadApprovals = () => api<Approval[]>("/approvals")
       .then((list) => { if (current) { setApprovals(list); setOffline(false); } })
       .catch(() => { if (current) setOffline(true); });
-    const loadPipeline = () => api<Pipeline>("/pipeline/current", { userId })
+    const loadPipeline = () => api<Pipeline>("/pipeline/current")
       .then((p) => {
         if (!current) return;
         // Same answer, same object: nothing re-renders between changes.
         setPipeline((old) => (JSON.stringify(old) === JSON.stringify(p) ? old : p));
       })
       .catch(() => {}); // The approvals request already reports an unreachable server.
-    api<Repo[]>("/repos", { userId })
+    api<Repo[]>("/repos")
       .then((list) => { if (current) { setRepos(list); setReposLoaded(true); } })
       .catch(() => {});
     loadApprovals();
@@ -124,7 +109,7 @@ export function IrisProvider({ children }: { children: ReactNode }) {
       setInterval(whenVisible(loadPipeline), PIPELINE_EVERY),
     ];
     return () => { current = false; timers.forEach(clearInterval); };
-  }, [userId, signedIn, attempt]);
+  }, [signedIn, attempt]);
 
   // ── toasts ─────────────────────────────────────────────────────────────
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -137,7 +122,7 @@ export function IrisProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // ── decisions, with a moment to undo ───────────────────────────────────
-  const pending = useRef<{ approval: Approval; decision: Decision; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const pending = useRef<{ approval: Approval; decision: Decision; note?: string; timer: ReturnType<typeof setTimeout> } | null>(null);
 
   const putBack = useCallback((id: string) => {
     setDecided((old) => new Set([...old].filter((x) => x !== id)));
@@ -149,29 +134,29 @@ export function IrisProvider({ children }: { children: ReactNode }) {
     pending.current = null;
     clearTimeout(p.timer);
     try {
-      const result = await api<{ prUrl?: string | null }>(`/approvals/${p.approval.id}/${p.decision}`, { userId, method: "POST" });
+      const result = await api<{ prUrl?: string | null }>(`/approvals/${p.approval.id}/${p.decision}`, { method: "POST", body: p.note ? { note: p.note } : undefined });
       if (p.decision === "approve" && result.prUrl) {
         setDrafts((n) => n + 1);
         engine.sendToGate();
         notify({ text: "Draft PR opened.", link: result.prUrl });
       } else {
-        notify({ text: { approve: "Recorded. No PR was opened.", reject: "Rejection recorded.", "request-changes": "Changes requested." }[p.decision] });
+        notify({ text: { approve: "Recorded. No PR was opened.", reject: "Rejection recorded.", "request-changes": "Iris is working on a new fix." }[p.decision] });
       }
     } catch (error) {
       putBack(p.approval.id);
       notify({ text: `That didn’t go through, so the fix is back in your queue. ${(error as Error).message}`, error: true });
     }
-  }, [engine, notify, putBack, userId]);
+  }, [engine, notify, putBack]);
 
-  const decide = useCallback((approval: Approval, decision: Decision) => {
+  const decide = useCallback((approval: Approval, decision: Decision, note?: string) => {
     void send(); // A second decision confirms the first.
     const opensPr = approval.diagnosis.build.repo.autonomyLevel === "draft_pr_eligible";
     setDecided((old) => new Set(old).add(approval.id));
     notify({
-      text: { approve: opensPr ? "Opening a draft PR" : "Marked as correct", reject: "Rejected. No PR opened.", "request-changes": "Changes requested" }[decision],
+      text: { approve: opensPr ? "Opening a draft PR" : "Marked as correct", reject: "Rejected. No PR opened.", "request-changes": "Asking Iris for a different fix" }[decision],
       undo: true,
     });
-    pending.current = { approval, decision, timer: setTimeout(() => void send(), UNDO_MS) };
+    pending.current = { approval, decision, note, timer: setTimeout(() => void send(), UNDO_MS) };
   }, [notify, send]);
 
   const undo = useCallback(() => {
@@ -194,7 +179,7 @@ export function IrisProvider({ children }: { children: ReactNode }) {
       value={{
         engine,
         auth: status === "loading" ? "loading" : signedIn ? "signedIn" : "signedOut",
-        signedIn, name, userId,
+        signedIn, name,
         approvals: open,
         waiting: offline ? 0 : open?.length ?? 0,
         repos: signedIn ? repos : [],

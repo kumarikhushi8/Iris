@@ -3,6 +3,7 @@ import { ConfigService } from "@nestjs/config";
 import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
 import * as fs from "fs";
+import type { FileChange } from "../common/unified-diff";
 
 // Wraps all interaction with the GitHub API behind one service.
 // Satisfies: FR-1, FR-3 (see folder-structure.md cross-reference table)
@@ -86,12 +87,36 @@ export class GithubService {
   }
 
   /**
-   * Fetches the repositories this installation has access to.
+   * The installation's repositories that this person owns or can push to.
+   * Installation ids are easy to guess, so knowing one proves nothing: without
+   * this check anyone could list, and connect, someone else's private repos.
    */
-  async getInstallationRepositories(installationId: string) {
+  async listRepositoriesFor(
+    installationId: string,
+    person: { githubId: string; login: string },
+  ): Promise<Array<{ id: number; full_name: string }>> {
     const octokit = await this.getInstallationClient(installationId);
-    const { data } = await octokit.rest.apps.listReposAccessibleToInstallation();
-    return data.repositories;
+    const all = await octokit.paginate(octokit.rest.apps.listReposAccessibleToInstallation, { per_page: 100 });
+
+    const canWrite = async (repo: (typeof all)[number]): Promise<boolean> => {
+      if (String(repo.owner.id) === person.githubId) return true;
+      try {
+        const { data } = await octokit.rest.repos.getCollaboratorPermissionLevel({
+          owner: repo.owner.login, repo: repo.name, username: person.login,
+        });
+        return data.permission === "admin" || data.permission === "write";
+      } catch {
+        return false; // not a collaborator, or GitHub won't say
+      }
+    };
+
+    const allowed: Array<{ id: number; full_name: string }> = [];
+    for (let i = 0; i < all.length; i += 20) {
+      const batch = all.slice(i, i + 20);
+      const answers = await Promise.all(batch.map(canWrite));
+      batch.forEach((r, j) => answers[j] && allowed.push({ id: r.id, full_name: r.full_name }));
+    }
+    return allowed;
   }
 
   /**
@@ -142,59 +167,56 @@ export class GithubService {
     await octokit.rest.issues.createComment({ owner, repo, issue_number: issueNumber, body });
   }
 
-    /**
-   * Creates a new branch from `baseBranch`, commits the given file content
-   * to it, and returns the branch name. This is the only way a fix's
-   * content ever reaches a real branch -- and per FR-17, this method (and
-   * openDraftPullRequest below) must only ever be called from approval/,
-   * after an Approval record with decision="approved" exists.
+  /**
+   * Puts a fix on a branch as one commit on top of `baseSha`. This is the only
+   * way a fix's content ever reaches a real branch -- and per FR-17, this
+   * method (and openDraftPullRequest below) must only ever be called from
+   * approval/, for a decision a person made.
+   *
+   * Safe to repeat: the branch belongs to Iris alone, so one left behind by an
+   * earlier try that failed half way is simply pointed at the new commit.
    */
-  async commitFixToNewBranch(
+  async commitFix(
     installationId: string,
     owner: string,
     repo: string,
-    baseBranch: string,
     baseSha: string,
-    filePath: string,
-    newContent: string,
-    branchSuffix: string,
-  ): Promise<string> {
+    branch: string,
+    message: string,
+    changes: FileChange[],
+  ): Promise<void> {
     const octokit = await this.getInstallationClient(installationId);
-    const branchName = `iris-fix-${branchSuffix}`;
+    const { git } = octokit.rest;
+    const { data: base } = await git.getCommit({ owner, repo, commit_sha: baseSha });
+    const { data: files } = await git.getTree({ owner, repo, tree_sha: base.tree.sha, recursive: "true" });
+    const modes = new Map(files.tree.map((f) => [f.path, f.mode]));
 
-    await octokit.rest.git.createRef({
+    const { data: tree } = await git.createTree({
       owner,
       repo,
-      ref: `refs/heads/${branchName}`,
-      sha: baseSha,
+      base_tree: base.tree.sha,
+      tree: changes.map(({ path, content }) => ({
+        path,
+        mode: (modes.get(path) ?? "100644") as "100644" | "100755",
+        type: "blob" as const,
+        ...(content === null ? { sha: null } : { content }),
+      })),
     });
+    const { data: commit } = await git.createCommit({ owner, repo, message, tree: tree.sha, parents: [baseSha] });
 
-    const { data: existingFile } = await octokit.rest.repos.getContent({
-      owner,
-      repo,
-      path: filePath,
-      ref: branchName,
-    });
-    const sha = "sha" in existingFile ? existingFile.sha : undefined;
-
-    await octokit.rest.repos.createOrUpdateFileContents({
-      owner,
-      repo,
-      path: filePath,
-      message: `Iris: automated fix for ${filePath}`,
-      content: Buffer.from(newContent, "utf8").toString("base64"),
-      branch: branchName,
-      sha,
-    });
-
-    return branchName;
+    try {
+      await git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha });
+    } catch (err) {
+      if ((err as { status?: number }).status !== 422) throw err;
+      await git.updateRef({ owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true });
+    }
   }
 
   /**
    * Opens a draft pull request containing a validated, human-approved fix.
    * IMPORTANT: per FR-17, this must only ever be called from approval/
-   * (Phase 4), after an Approval record with decision="approved" exists.
-   * Phase 0 code never calls this method.
+   * (Phase 4), for a decision a person made.
+   * Returns the PR that is already open for the branch, if there is one.
    */
   async openDraftPullRequest(
     installationId: string,
@@ -203,6 +225,8 @@ export class GithubService {
     params: { title: string; body: string; head: string; base: string },
   ): Promise<string> {
     const octokit = await this.getInstallationClient(installationId);
+    const { data: open } = await octokit.rest.pulls.list({ owner, repo, head: `${owner}:${params.head}`, state: "open" });
+    if (open[0]) return open[0].html_url;
     const { data } = await octokit.rest.pulls.create({
       owner,
       repo,
@@ -215,5 +239,3 @@ export class GithubService {
     return data.html_url;
   }
 }
-
-

@@ -1,23 +1,10 @@
-import {
-  Body,
-  Controller,
-  Delete,
-  Get,
-  Param,
-  Patch,
-  Post,
-  Headers,
-  UnauthorizedException,
-} from "@nestjs/common";
-import { ReposService } from "./repos.service";
+import { Body, Controller, Delete, Get, Param, Patch, Post } from "@nestjs/common";
+import { CurrentUser, IrisUser } from "../auth/current-user.decorator";
 import { GithubService } from "../github/github.service";
+import { AutonomyLevel, ReposService } from "./repos.service";
+
 // Satisfies: FR-2
 // Repository connection + autonomy configuration endpoints.
-//
-// Authentication note: until a full session/JWT middleware is wired in,
-// the caller supplies their Iris userId via the X-User-Id header. The
-// frontend sets this after exchanging the GitHub OAuth session for a
-// backend user record (see users/ module).
 @Controller("repos")
 export class ReposController {
   constructor(
@@ -25,72 +12,38 @@ export class ReposController {
     private readonly githubService: GithubService,
   ) {}
 
-  /** List all repos connected by the authenticated user. */
+  /** List all repos connected by the signed-in user. */
   @Get()
-  list(@Headers("x-user-id") userId: string) {
-    this.requireUserId(userId);
-    return this.reposService.listForUser(userId);
+  list(@CurrentUser() user: IrisUser) {
+    return this.reposService.listForUser(user.id);
   }
 
-  /** Get repositories accessible to a specific installation ID */
+  /** The repositories of an installation that the signed-in user may connect. */
   @Get("installation/:installationId/repositories")
-  async getInstallationRepositories(
-    @Headers("x-user-id") userId: string,
-    @Param("installationId") installationId: string,
-  ) {
-    this.requireUserId(userId);
-    return this.githubService.getInstallationRepositories(installationId);
+  getInstallationRepositories(@CurrentUser() user: IrisUser, @Param("installationId") installationId: string) {
+    return this.githubService.listRepositoriesFor(installationId, user);
   }
 
-  /**
-   * Connect a repository.
-   * Body: { githubRepoId, name, installationId, autonomyLevel? }
-   */
+  /** Connect a repository. */
   @Post()
   connect(
-    @Headers("x-user-id") userId: string,
+    @CurrentUser() user: IrisUser,
     @Body("githubRepoId") githubRepoId: string,
-    @Body("name") name: string,
     @Body("installationId") installationId: string,
-    @Body("autonomyLevel") autonomyLevel?: "comment_only" | "draft_pr_eligible",
+    @Body("autonomyLevel") autonomyLevel?: AutonomyLevel,
   ) {
-    this.requireUserId(userId);
-    return this.reposService.connect({
-      userId,
-      githubRepoId,
-      name,
-      installationId,
-      autonomyLevel,
-    });
+    return this.reposService.connect(user, { githubRepoId, installationId, autonomyLevel });
   }
 
-  /**
-   * Update the autonomy level for a connected repo (FR-2).
-   * Body: { autonomyLevel: "comment_only" | "draft_pr_eligible" }
-   */
+  /** Update what Iris may do in a connected repo (FR-2). */
   @Patch(":id/autonomy")
-  setAutonomy(
-    @Param("id") repoId: string,
-    @Headers("x-user-id") userId: string,
-    @Body("autonomyLevel") autonomyLevel: "comment_only" | "draft_pr_eligible",
-  ) {
-    this.requireUserId(userId);
-    return this.reposService.setAutonomy(repoId, userId, autonomyLevel);
+  setAutonomy(@Param("id") repoId: string, @CurrentUser() user: IrisUser, @Body("autonomyLevel") autonomyLevel: AutonomyLevel) {
+    return this.reposService.setAutonomy(repoId, user.id, autonomyLevel);
   }
 
   /** Disconnect a repository from Iris. */
   @Delete(":id")
-  disconnect(
-    @Param("id") repoId: string,
-    @Headers("x-user-id") userId: string,
-  ) {
-    this.requireUserId(userId);
-    return this.reposService.disconnect(repoId, userId);
-  }
-
-  private requireUserId(userId: string | undefined): asserts userId is string {
-    if (!userId) {
-      throw new UnauthorizedException("X-User-Id header is required");
-    }
+  disconnect(@Param("id") repoId: string, @CurrentUser() user: IrisUser) {
+    return this.reposService.disconnect(repoId, user.id);
   }
 }

@@ -457,10 +457,10 @@ export class WorldEngine {
         b.rot = Math.sin(this.time * 9) * 3;
         if (j.t < 3 || stage === "diagnosing") break;
         this.set({ gear: "" });
-        if (stage === "infra" || stage === "no_fix") {
+        if (stage === "infra" || stage === "no_fix" || stage === "error") {
           enter("sendBack");
           if (j.demo) this.showDemo(stage, 1);
-          this.say(stage === "infra" ? "Not a code bug. I won’t guess." : "I can’t suggest a safe fix.", 3200);
+          this.say(stage === "infra" ? "Not a code bug. I won’t guess." : stage === "error" ? "Something went wrong on my side." : "I can’t suggest a safe fix.", 3200);
         } else {
           enter("carry");
           this.say("Found it. Now to prove it.", 1900);
