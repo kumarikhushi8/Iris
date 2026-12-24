@@ -1,17 +1,11 @@
 "use client";
 import { SessionProvider } from "next-auth/react";
-import { useUserSync } from "@/hooks/useUserSync";
-
-function SyncUser() {
-  useUserSync();
-  return null;
-}
+import { IrisProvider } from "@/components/IrisProvider";
 
 export function Providers({ children }: { children: React.ReactNode }) {
   return (
     <SessionProvider>
-      <SyncUser />
-      {children}
+      <IrisProvider>{children}</IrisProvider>
     </SessionProvider>
   );
 }
